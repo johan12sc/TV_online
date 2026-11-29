@@ -5,6 +5,10 @@ Télé en ligne - mini serveur IPTV
 2. Analyse (parse) le fichier pour en extraire les chaînes
 3. TESTE chaque flux et ne garde que les chaînes qui répondent vraiment
 4. Sert une page web avec un lecteur vidéo
+5. RELAIS : les chaînes que le navigateur ne peut pas lire directement
+   (pas d'autorisation CORS, lien en http, en-têtes spéciaux) passent par notre
+   serveur, qui va chercher le flux à leur place. C'est ce qui débloque la
+   majorité des chaînes.
 
 Pour durer dans le temps :
 - la playlist est retéléchargée régulièrement (iptv-org la met à jour tous les
@@ -13,20 +17,24 @@ Pour durer dans le temps :
 - une chaîne qui ne passe pas dans le navigateur est signalée et masquée.
 
 Lancer en local :  python app.py   puis ouvrir http://localhost:5000
-En ligne (Render) : gunicorn app:app --workers 1 --threads 8 --timeout 120
+En ligne (Render) : gunicorn app:app --workers 1 --threads 16 --timeout 120
 """
 
+import hashlib
+import hmac
 import json
 import os
+import secrets
 import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from urllib.parse import urljoin
+from itertools import chain
+from urllib.parse import urlencode, urljoin
 
 import requests
-from flask import Flask, jsonify, render_template, request
+from flask import Flask, Response, abort, jsonify, render_template, request
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 app = Flask(__name__)
@@ -36,11 +44,27 @@ app.wsgi_app = ProxyFix(app.wsgi_app, x_proto=1, x_host=1)
 # Adresse des playlists publiées par iptv-org (une par pays)
 URL_PAYS = "https://iptv-org.github.io/iptv/countries/{code}.m3u"
 URL_THEME = "https://iptv-org.github.io/iptv/categories/{code}.m3u"
+URL_LANGUE = "https://iptv-org.github.io/iptv/languages/{code}.m3u"
 
 # Thèmes proposés dans le menu : chaînes du monde entier, triées par sujet
 THEMES = {
     "animation": "Animation & animé",
     "kids": "Enfants",
+    "movies": "Films",
+    "series": "Séries",
+    "sports": "Sport",
+    "news": "Infos",
+    "music": "Musique",
+    "documentary": "Documentaires",
+    "entertainment": "Divertissement",
+    "comedy": "Comédie",
+}
+
+# Langues : toutes les chaînes du monde qui parlent cette langue (les plus grosses listes)
+LANGUES = {
+    "fra": "Toutes les chaînes en français",
+    "eng": "Toutes les chaînes en anglais",
+    "ara": "Toutes les chaînes en arabe",
 }
 
 # Mots qui reconnaissent une chaîne d'animé japonais (pour le filtre « Animé »)
@@ -59,14 +83,36 @@ PAYS = {
     "tn": "Tunisie",
     "sn": "Sénégal",
     "ci": "Côte d'Ivoire",
+    "ml": "Mali",
+    "bf": "Burkina Faso",
+    "bj": "Bénin",
+    "tg": "Togo",
+    "gn": "Guinée",
+    "ne": "Niger",
     "cm": "Cameroun",
+    "ga": "Gabon",
+    "cg": "Congo",
     "cd": "RD Congo",
+    "mg": "Madagascar",
+    "ng": "Nigeria",
+    "gh": "Ghana",
     "ht": "Haïti",
     "us": "États-Unis",
     "uk": "Royaume-Uni",
     "es": "Espagne",
+    "pt": "Portugal",
     "de": "Allemagne",
     "it": "Italie",
+    "br": "Brésil",
+    "tr": "Turquie",
+    "in": "Inde",
+}
+
+# Tous les choix possibles du menu -> adresse de la playlist
+PLAYLISTS = {
+    **{code: URL_PAYS.format(code=code) for code in PAYS},
+    **{code: URL_THEME.format(code=code) for code in THEMES},
+    **{code: URL_LANGUE.format(code=code) for code in LANGUES},
 }
 
 # ---------- Réglages ----------
@@ -76,7 +122,7 @@ FICHIER_MASQUEES = DOSSIER_CACHE / "masquees.json"
 
 DUREE_VERIFICATION = 6 * 3600      # on revérifie les chaînes toutes les 6 heures
 DUREE_MASQUAGE = 3 * 24 * 3600     # une chaîne signalée reste masquée 3 jours
-NB_TESTS_EN_PARALLELE = 40         # nombre de chaînes testées en même temps
+NB_TESTS_EN_PARALLELE = 50         # nombre de chaînes testées en même temps
 DELAI = (5, 8)                     # secondes : (connexion, réponse)
 
 # On se présente comme un navigateur, depuis notre page web
@@ -87,6 +133,10 @@ ENTETES = {
                   "(KHTML, like Gecko) Chrome/130.0 Safari/537.36",
     "Origin": ORIGINE,
 }
+
+# Clé secrète qui signe les liens du relais : sans elle, personne ne peut se servir
+# de notre serveur pour télécharger n'importe quoi sur Internet
+CLE_RELAIS = os.environ.get("CLE_RELAIS", secrets.token_hex(16)).encode()
 
 # Avancement des vérifications en cours : {code: {"fait": 12, "total": 208}}
 EN_COURS = {}
@@ -116,10 +166,21 @@ def parser_m3u(texte):
                 "nom": nom,
                 "logo": attributs.get("tvg-logo", ""),
                 "categorie": attributs.get("group-title", "") or "Autres",
+                # Certaines chaînes exigent un navigateur précis ou une page d'origine
+                "ua": attributs.get("http-user-agent", ""),
+                "referer": attributs.get("http-referrer", ""),
             }
             # On ajoute la catégorie « Animé » aux chaînes reconnues par leur nom
             if any(mot in nom.lower() for mot in MOTS_ANIME):
                 infos["categorie"] += ";Animé"
+
+        elif ligne.startswith("#EXTVLCOPT:") and infos:
+            # Options pour le lecteur, ex :  #EXTVLCOPT:http-referrer=https://site.com/
+            cle, _, valeur = ligne[len("#EXTVLCOPT:"):].partition("=")
+            if cle == "http-user-agent":
+                infos["ua"] = valeur.strip()
+            elif cle == "http-referrer":
+                infos["referer"] = valeur.strip()
 
         elif ligne and not ligne.startswith("#") and infos:
             # Première ligne non commentée après #EXTINF = le lien du flux
@@ -134,8 +195,7 @@ def telecharger_playlist(code):
     """Télécharge la playlist ; si GitHub ne répond pas, reprend la copie locale."""
     copie = DOSSIER_CACHE / f"{code}.m3u"
     try:
-        modele = URL_THEME if code in THEMES else URL_PAYS
-        reponse = requests.get(modele.format(code=code), timeout=20)
+        reponse = requests.get(PLAYLISTS[code], timeout=30)
         reponse.raise_for_status()
         reponse.encoding = "utf-8"
         copie.write_text(reponse.text, encoding="utf-8")
@@ -152,13 +212,23 @@ def cors_ok(reponse):
     return reponse.headers.get("Access-Control-Allow-Origin") in ("*", ORIGINE)
 
 
-def lire_playlist_hls(url):
+def entetes_pour(ua="", referer=""):
+    """En-têtes à envoyer pour une chaîne (certaines exigent leur propre User-Agent / Referer)."""
+    entetes = dict(ENTETES)
+    if ua:
+        entetes["User-Agent"] = ua
+    if referer:
+        entetes["Referer"] = referer
+    return entetes
+
+
+def lire_playlist_hls(url, entetes):
     """Télécharge un fichier .m3u8.
 
     Renvoie (lignes, adresse finale après redirection, CORS autorisé ?)
     ou None si ce n'est pas une playlist HLS valide.
     """
-    reponse = requests.get(url, headers=ENTETES, timeout=DELAI, stream=True)
+    reponse = requests.get(url, headers=entetes, timeout=DELAI, stream=True)
     try:
         if reponse.status_code != 200:
             return None
@@ -171,33 +241,80 @@ def lire_playlist_hls(url):
         reponse.close()
 
 
-def flux_fonctionne(url):
-    """Vrai si la chaîne diffuse vraiment : on va jusqu'à un morceau de vidéo.
+def flux_fonctionne(chaine):
+    """Teste si la chaîne diffuse vraiment : on va jusqu'à un morceau de vidéo.
+
+    Renvoie :
+      "direct" -> le navigateur peut lire le flux tout seul
+      "relais" -> le flux marche, mais le navigateur doit passer par notre serveur
+      None     -> la chaîne ne diffuse pas
 
     Un flux HLS a souvent 2 niveaux :
       playlist principale -> playlist d'une qualité -> morceaux de vidéo (segments)
-    À chaque niveau, le serveur doit autoriser notre page à lire le fichier (CORS).
     """
+    url = chaine["url"]
+    entetes = entetes_pour(chaine.get("ua"), chaine.get("referer"))
+    # Le navigateur ne peut pas changer User-Agent / Referer : ces chaînes passent par le relais
+    direct = not chaine.get("ua") and not chaine.get("referer")
     try:
         for _ in range(3):  # on descend de niveau en niveau
-            resultat = lire_playlist_hls(url)
+            resultat = lire_playlist_hls(url, entetes)
             if resultat is None:
-                return False
+                return None
             lignes, url, autorise = resultat
-            if not autorise:
-                return False
+            # Pas d'autorisation CORS ou lien en http : le navigateur sera bloqué
+            if not autorise or not url.startswith("https://"):
+                direct = False
             liens = [urljoin(url, l) for l in lignes if not l.startswith("#")]
             if not liens:
-                return False
+                return None
             if any(l.startswith("#EXTINF") for l in lignes):
                 # Dernier niveau : on teste le dernier morceau de vidéo
-                segment = requests.get(liens[-1], headers=ENTETES, timeout=DELAI, stream=True)
+                segment = requests.get(liens[-1], headers=entetes, timeout=DELAI, stream=True)
                 segment.close()
-                return segment.status_code in (200, 206) and cors_ok(segment)
+                if segment.status_code not in (200, 206):
+                    return None
+                if not cors_ok(segment) or not segment.url.startswith("https://"):
+                    direct = False
+                return "direct" if direct else "relais"
             url = liens[0]  # playlist principale : on suit la première qualité
-        return False
+        return None
     except (requests.RequestException, OSError, ValueError):
-        return False
+        return None
+
+
+# ---------- Relais : notre serveur va chercher le flux à la place du navigateur ----------
+def signer(url, ua="", referer=""):
+    texte = f"{url}\n{ua}\n{referer}".encode()
+    return hmac.new(CLE_RELAIS, texte, hashlib.sha256).hexdigest()[:24]
+
+
+def lien_relais(url, ua="", referer=""):
+    """Adresse (sur notre site) qui renvoie le contenu de `url`."""
+    parametres = {"u": url}
+    if ua:
+        parametres["ua"] = ua
+    if referer:
+        parametres["r"] = referer
+    parametres["s"] = signer(url, ua, referer)
+    return "/relais?" + urlencode(parametres)
+
+
+def reecrire_playlist(texte, base, ua, referer):
+    """Dans un .m3u8, remplace chaque lien par un lien qui passe par notre relais."""
+    def via_relais(lien):
+        return lien_relais(urljoin(base, lien), ua, referer)
+
+    lignes = []
+    for ligne in texte.splitlines():
+        propre = ligne.strip()
+        if propre and not propre.startswith("#"):
+            ligne = via_relais(propre)  # lien vers une qualité ou un morceau de vidéo
+        elif 'URI="' in propre:
+            # Clés de chiffrement, pistes audio, sous-titres :  URI="..."
+            ligne = re.sub(r'URI="([^"]+)"', lambda m: f'URI="{via_relais(m.group(1))}"', ligne)
+        lignes.append(ligne)
+    return "\n".join(lignes) + "\n"
 
 
 # ---------- 3. Chaînes masquées (signalées par le navigateur) ----------
@@ -213,7 +330,8 @@ def lire_masquees():
 
 # ---------- 4. Vérifier toutes les chaînes d'un pays ----------
 def fichier_resultat(code):
-    return DOSSIER_CACHE / f"{code}.json"
+    # « v2 » : les anciens résultats (sans relais) sont ignorés et retestés
+    return DOSSIER_CACHE / f"{code}.v2.json"
 
 
 def lire_resultat(code):
@@ -232,15 +350,19 @@ def verifier_pays(code):
         EN_COURS[code]["total"] = len(chaines)
 
         def tester(chaine):
-            ok = flux_fonctionne(chaine["url"])
+            mode = flux_fonctionne(chaine)
             with VERROU:
                 EN_COURS[code]["fait"] += 1
-            return ok
+            return mode
 
         with ThreadPoolExecutor(NB_TESTS_EN_PARALLELE) as groupe:
             resultats = list(groupe.map(tester, chaines))
 
-        valides = [c for c, ok in zip(chaines, resultats) if ok]
+        valides = []
+        for chaine, mode in zip(chaines, resultats):
+            if mode:
+                chaine["mode"] = mode
+                valides.append(chaine)
         fichier_resultat(code).write_text(json.dumps({
             "date": time.time(),
             "total": len(chaines),
@@ -258,13 +380,13 @@ def verifier_pays(code):
 # ---------- 5. Les routes web ----------
 @app.route("/")
 def accueil():
-    return render_template("index.html", pays=PAYS, themes=THEMES)
+    return render_template("index.html", pays=PAYS, themes=THEMES, langues=LANGUES)
 
 
 @app.route("/api/chaines")
 def api_chaines():
     code = request.args.get("pays", "fr").lower()
-    if code not in PAYS and code not in THEMES:
+    if code not in PLAYLISTS:
         return jsonify({"erreur": "Choix inconnu"}), 400
     forcer = request.args.get("forcer") == "1"
 
@@ -287,16 +409,80 @@ def api_chaines():
 
     # Liste prête (si une revérification tourne, on montre l'ancienne en attendant)
     masquees = lire_masquees()
-    chaines = [c for c in resultat["chaines"] if c["url"] not in masquees]
-    if request.scheme == "https":
-        # Une page en https n'a pas le droit de lire un flux en http (contenu mixte)
-        chaines = [c for c in chaines if c["url"].startswith("https://")]
+    chaines = []
+    for c in resultat["chaines"]:
+        if c["url"] in masquees:
+            continue
+        c = dict(c)
+        # « lien » = l'adresse que le lecteur doit ouvrir (directe ou via notre relais)
+        if c.get("mode") == "direct":
+            c["lien"] = c["url"]
+        else:
+            c["lien"] = lien_relais(c["url"], c.get("ua", ""), c.get("referer", ""))
+        chaines.append(c)
     return jsonify({
         "etat": "pret",
         "chaines": chaines,
         "total": resultat["total"],
         "date": resultat["date"],
     })
+
+
+@app.route("/relais")
+def relais():
+    """Va chercher un fichier du flux (playlist ou morceau de vidéo) et le renvoie au navigateur."""
+    url = request.args.get("u", "")
+    ua = request.args.get("ua", "")
+    referer = request.args.get("r", "")
+    if not url.startswith(("http://", "https://")):
+        abort(400)
+    if not hmac.compare_digest(request.args.get("s", ""), signer(url, ua, referer)):
+        abort(403)  # lien non signé par nous : refusé
+
+    entetes = entetes_pour(ua, referer)
+    entetes.pop("Origin", None)
+    if "Range" in request.headers:
+        entetes["Range"] = request.headers["Range"]
+    try:
+        distant = requests.get(url, headers=entetes, timeout=DELAI, stream=True)
+    except requests.RequestException:
+        abort(502)
+    if distant.status_code >= 400:
+        distant.close()
+        abort(distant.status_code if distant.status_code < 600 else 502)
+
+    morceaux = distant.iter_content(64 * 1024)
+    try:
+        premier = next(morceaux, b"")
+    except (requests.RequestException, OSError):
+        distant.close()
+        abort(502)
+
+    if premier.lstrip().startswith(b"#EXTM3U"):
+        # C'est une playlist : on la lit en entier et on réécrit ses liens
+        try:
+            texte = (premier + b"".join(morceaux)).decode("utf-8", "ignore")
+        finally:
+            distant.close()
+        return Response(reecrire_playlist(texte, distant.url, ua, referer),
+                        mimetype="application/vnd.apple.mpegurl",
+                        headers={"Cache-Control": "no-cache"})
+
+    # Sinon c'est un morceau de vidéo : on le transmet au fur et à mesure
+    def transmettre():
+        try:
+            yield from chain([premier], morceaux)
+        except (requests.RequestException, OSError):
+            pass
+        finally:
+            distant.close()
+
+    entetes_reponse = {}
+    if "Content-Range" in distant.headers:
+        entetes_reponse["Content-Range"] = distant.headers["Content-Range"]
+    return Response(transmettre(), status=distant.status_code,
+                    content_type=distant.headers.get("Content-Type", "video/mp2t"),
+                    headers=entetes_reponse)
 
 
 @app.route("/api/signaler", methods=["POST"])

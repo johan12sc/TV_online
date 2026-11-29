@@ -23,6 +23,11 @@
             <option value="{{ code }}">{{ nom }}</option>
           {% endfor %}
         </optgroup>
+        <optgroup label="Langues (beaucoup de chaînes)">
+          {% for code, nom in langues.items() %}
+            <option value="{{ code }}">{{ nom }}</option>
+          {% endfor %}
+        </optgroup>
       </select>
     </div>
   </header>

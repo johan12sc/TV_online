@@ -6,7 +6,10 @@ services:
     plan: free
     buildCommand: pip install -r requirements.txt
     # 1 seul worker : l'avancement des tests est gardé en mémoire
-    startCommand: gunicorn app:app --workers 1 --threads 8 --timeout 120
+    startCommand: gunicorn app:app --workers 1 --threads 16 --timeout 120
     envVars:
+      # Clé qui signe les liens du relais (Render la génère toute seule)
+      - key: CLE_RELAIS
+        generateValue: true
       - key: PYTHON_VERSION
         value: 3.12.7

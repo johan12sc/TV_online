@@ -164,7 +164,7 @@ function lire(chaine, reconnexion = false) {
   if (window.Hls && Hls.isSupported()) {
     // Cas général (Chrome, Firefox, Edge) : hls.js lit le .m3u8
     hls = new Hls();
-    hls.loadSource(chaine.url);
+    hls.loadSource(chaine.lien || chaine.url);  // lien direct ou via notre relais
     hls.attachMedia(video);
     hls.on(Hls.Events.MANIFEST_PARSED, () => video.play().catch(() => {}));
     hls.on(Hls.Events.ERROR, (evenement, donnees) => {
@@ -176,7 +176,7 @@ function lire(chaine, reconnexion = false) {
     });
   } else {
     // Safari / iPhone : le navigateur lit le HLS tout seul
-    video.src = chaine.url;
+    video.src = chaine.lien || chaine.url;
     video.onerror = () => enPanne(chaine);
     video.play().catch(() => {});
   }
