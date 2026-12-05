@@ -2,65 +2,212 @@
 <html lang="fr">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Télé en ligne</title>
-  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Télé en ligne · La TV en direct, gratuite</title>
+  <meta name="description" content="Regarde des centaines de chaînes de télévision en direct, gratuitement, sur ton téléphone ou ton ordinateur.">
+  <meta name="theme-color" content="#0b0b0f">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Télé">
+  <link rel="manifest" href="/manifest.json">
+  <link rel="icon" href="{{ url_for('static', filename='icone.svg') }}" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="{{ url_for('static', filename='icone.svg') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css', v=version) }}">
 </head>
 <body>
 
-  <header class="entete">
-    <h1><span class="point"></span> Télé en ligne</h1>
-    <div class="outils">
-      <button id="reverifier" title="Retélécharger la playlist et retester toutes les chaînes">Revérifier</button>
-      <select id="pays" aria-label="Pays ou thème">
-        <optgroup label="Pays">
-          {% for code, nom in pays.items() %}
-            <option value="{{ code }}">{{ nom }}</option>
-          {% endfor %}
-        </optgroup>
-        <optgroup label="Thèmes">
-          {% for code, nom in themes.items() %}
-            <option value="{{ code }}">{{ nom }}</option>
-          {% endfor %}
-        </optgroup>
-        <optgroup label="Langues (beaucoup de chaînes)">
-          {% for code, nom in langues.items() %}
-            <option value="{{ code }}">{{ nom }}</option>
-          {% endfor %}
-        </optgroup>
-      </select>
+  <!-- Icônes (réutilisées partout avec <use href="#i-…">) -->
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <symbol id="i-recherche" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" stroke-width="2.2"/><path d="m20 20-3.6-3.6" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></symbol>
+    <symbol id="i-maison" viewBox="0 0 24 24"><path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6h-6v6H4a1 1 0 0 1-1-1z" fill="currentColor"/></symbol>
+    <symbol id="i-coeur" viewBox="0 0 24 24"><path d="M12 20.5s-7.5-4.6-9.3-9.4C1.4 7.6 3.6 4 7.2 4c2 0 3.6 1.1 4.8 2.8C13.2 5.1 14.8 4 16.8 4c3.6 0 5.8 3.6 4.5 7.1-1.8 4.8-9.3 9.4-9.3 9.4z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></symbol>
+    <symbol id="i-coeur-plein" viewBox="0 0 24 24"><path d="M12 20.5s-7.5-4.6-9.3-9.4C1.4 7.6 3.6 4 7.2 4c2 0 3.6 1.1 4.8 2.8C13.2 5.1 14.8 4 16.8 4c3.6 0 5.8 3.6 4.5 7.1-1.8 4.8-9.3 9.4-9.3 9.4z" fill="currentColor"/></symbol>
+    <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2"/><path d="M3 12h18M12 3c2.6 2.6 3.8 5.6 3.8 9s-1.2 6.4-3.8 9c-2.6-2.6-3.8-5.6-3.8-9S9.4 5.6 12 3z" fill="none" stroke="currentColor" stroke-width="2"/></symbol>
+    <symbol id="i-lecture" viewBox="0 0 24 24"><path d="M7 4.5v15a1 1 0 0 0 1.5.9l12-7.5a1 1 0 0 0 0-1.8l-12-7.5A1 1 0 0 0 7 4.5z" fill="currentColor"/></symbol>
+    <symbol id="i-precedent" viewBox="0 0 24 24"><path d="M6 5v14M19 5.5v13a.8.8 0 0 1-1.2.7L8.5 12.7a.8.8 0 0 1 0-1.4l9.3-6.5a.8.8 0 0 1 1.2.7z" fill="currentColor" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
+    <symbol id="i-suivant" viewBox="0 0 24 24"><path d="M18 5v14M5 5.5v13a.8.8 0 0 0 1.2.7l9.3-6.5a.8.8 0 0 0 0-1.4L6.2 4.8A.8.8 0 0 0 5 5.5z" fill="currentColor" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
+    <symbol id="i-pip" viewBox="0 0 24 24"><rect x="2.5" y="4.5" width="19" height="15" rx="2.5" fill="none" stroke="currentColor" stroke-width="2"/><rect x="12" y="11.5" width="7" height="5" rx="1" fill="currentColor"/></symbol>
+    <symbol id="i-partage" viewBox="0 0 24 24"><path d="M12 15V3m0 0L7.5 7.5M12 3l4.5 4.5M5 12v7a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-fermer" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></symbol>
+    <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-droite" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-gauche" viewBox="0 0 24 24"><path d="m15 5-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-actualiser" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-plein-ecran" viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+  </svg>
+
+  <!-- ========== En-tête ========== -->
+  <header class="barre" id="barre">
+    <a class="marque" href="/" aria-label="Télé en ligne, accueil">
+      <img src="{{ url_for('static', filename='icone.svg') }}" alt="" width="34" height="34">
+      <span>Télé<b>en ligne</b></span>
+    </a>
+
+    <nav class="nav-haut" aria-label="Navigation">
+      <button data-vue="accueil" class="actif">Accueil</button>
+      <button data-vue="maliste">Ma liste</button>
+    </nav>
+
+    <div class="barre-actions">
+      <button class="btn-icone" id="btn-recherche" aria-label="Rechercher une chaîne" title="Rechercher (/)">
+        <svg><use href="#i-recherche"/></svg>
+      </button>
+      <button class="choix-pays" id="btn-pays" aria-haspopup="dialog">
+        <span id="pays-drapeau" class="drapeau"></span>
+        <span id="pays-nom">France</span>
+        <svg><use href="#i-chevron"/></svg>
+      </button>
     </div>
   </header>
 
-  <main class="page">
+  <!-- Barre de recherche (s'ouvre sous l'en-tête) -->
+  <div class="recherche" id="recherche" hidden>
+    <svg><use href="#i-recherche"/></svg>
+    <input id="recherche-champ" type="search" placeholder="Rechercher une chaîne…" aria-label="Rechercher une chaîne" autocomplete="off">
+    <button class="btn-icone petit" id="recherche-fermer" aria-label="Fermer la recherche"><svg><use href="#i-fermer"/></svg></button>
+  </div>
 
-    <!-- Lecteur -->
-    <section class="lecteur">
-      <div class="ecran">
-        <video id="video" controls autoplay playsinline></video>
-        <div id="message" class="message">Choisis une chaîne dans la liste</div>
+  <main id="contenu">
+
+    <!-- ========== Scène : bannière d'accueil OU lecteur ========== -->
+    <section class="scene" id="scene">
+
+      <!-- Bannière « à la une » -->
+      <div class="accroche" id="accroche">
+        <div class="accroche-fond" id="accroche-fond"></div>
+        <div class="accroche-texte">
+          <span class="etiquette-direct"><i></i> EN DIRECT</span>
+          <h1 id="accroche-titre">La télé en direct, partout.</h1>
+          <p id="accroche-sous-titre">Des centaines de chaînes testées en continu. Choisis, appuie, regarde.</p>
+          <div class="accroche-boutons">
+            <button class="btn btn-principal" id="accroche-regarder" disabled>
+              <svg><use href="#i-lecture"/></svg> Regarder
+            </button>
+            <button class="btn btn-verre" id="accroche-pays">
+              <svg><use href="#i-globe"/></svg> Changer de pays
+            </button>
+          </div>
+        </div>
+        <img class="accroche-logo" id="accroche-logo" alt="" hidden>
       </div>
-      <div class="en-cours">
-        <img id="logo-en-cours" alt="" hidden>
-        <div>
-          <div id="nom-en-cours" class="nom-en-cours">Aucune chaîne</div>
-          <div id="categorie-en-cours" class="discret"></div>
+
+      <!-- Lecteur -->
+      <div class="lecteur" id="lecteur" hidden>
+        <div class="ecran" id="ecran">
+          <video id="video" controls playsinline autoplay></video>
+          <span class="etiquette-direct sur-video"><i></i> DIRECT</span>
+
+          <!-- Voile : connexion / erreur -->
+          <div class="voile" id="voile" hidden>
+            <div class="voile-boite">
+              <div class="voile-logo" id="voile-logo"></div>
+              <div class="anneau" id="voile-anneau"></div>
+              <p class="voile-titre" id="voile-titre">Connexion…</p>
+              <p class="voile-texte" id="voile-texte"></p>
+              <div class="voile-boutons" id="voile-boutons"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="lecture-infos">
+          <div class="lecture-chaine">
+            <div class="vignette" id="lecture-logo"></div>
+            <div class="lecture-texte">
+              <h2 id="lecture-nom">—</h2>
+              <p id="lecture-meta" class="discret"></p>
+            </div>
+          </div>
+          <div class="lecture-actions">
+            <button class="btn-icone" id="btn-precedent" aria-label="Chaîne précédente" title="Chaîne précédente (P)"><svg><use href="#i-precedent"/></svg></button>
+            <button class="btn-icone" id="btn-suivant" aria-label="Chaîne suivante" title="Chaîne suivante (N)"><svg><use href="#i-suivant"/></svg></button>
+            <button class="btn-icone" id="btn-favori" aria-label="Ajouter à Ma liste" title="Ma liste (L)"><svg><use href="#i-coeur"/></svg></button>
+            <button class="btn-icone" id="btn-pip" aria-label="Image dans l'image" title="Image dans l'image" hidden><svg><use href="#i-pip"/></svg></button>
+            <button class="btn-icone" id="btn-plein-ecran" aria-label="Plein écran" title="Plein écran (F)"><svg><use href="#i-plein-ecran"/></svg></button>
+            <button class="btn-icone" id="btn-partage" aria-label="Partager" title="Partager"><svg><use href="#i-partage"/></svg></button>
+            <button class="btn-icone" id="btn-fermer-lecteur" aria-label="Fermer le lecteur" title="Fermer"><svg><use href="#i-fermer"/></svg></button>
+          </div>
         </div>
       </div>
     </section>
 
-    <!-- Liste des chaînes -->
-    <aside class="liste">
-      <input id="recherche" type="search" placeholder="Rechercher une chaîne…" aria-label="Rechercher">
-      <div id="categories" class="categories"></div>
-      <div id="compteur" class="discret compteur"></div>
-      <ul id="chaines" class="chaines"></ul>
-    </aside>
+    <!-- ========== Filtres (catégories) ========== -->
+    <div class="filtres" id="filtres" role="tablist" aria-label="Catégories"></div>
 
+    <!-- ========== Préparation des chaînes ========== -->
+    <section class="preparation" id="preparation" hidden aria-live="polite">
+      <div class="preparation-carte">
+        <svg class="progression" viewBox="0 0 100 100" aria-hidden="true">
+          <circle cx="50" cy="50" r="44" class="progression-fond"/>
+          <circle cx="50" cy="50" r="44" class="progression-barre" id="progression-barre"/>
+        </svg>
+        <span class="progression-pourcent" id="progression-pourcent">0%</span>
+        <div class="preparation-texte">
+          <h3 id="preparation-titre">On prépare tes chaînes</h3>
+          <ol class="etapes">
+            <li id="etape-1" class="en-cours">Récupération de la liste</li>
+            <li id="etape-2">Test de chaque chaîne <span id="etape-2-detail"></span></li>
+            <li id="etape-3">Prêt à regarder</li>
+          </ol>
+          <p class="astuce" id="astuce"></p>
+        </div>
+      </div>
+    </section>
+
+    <!-- ========== Rangées (accueil) ========== -->
+    <div class="rangees" id="rangees"></div>
+
+    <!-- ========== Grille (catégorie, recherche, Ma liste) ========== -->
+    <section class="vue-grille" id="vue-grille" hidden>
+      <div class="vue-grille-tete">
+        <button class="btn-icone petit" id="grille-retour" aria-label="Retour"><svg><use href="#i-gauche"/></svg></button>
+        <h2 id="grille-titre"></h2>
+        <span class="discret" id="grille-compte"></span>
+      </div>
+      <div class="grille" id="grille"></div>
+      <div id="sentinelle" class="sentinelle"></div>
+    </section>
+
+    <!-- Message quand il n'y a rien à afficher -->
+    <div class="vide" id="vide" hidden></div>
+
+    <footer class="pied">
+      <p id="pied-etat" class="discret"></p>
+      <button class="lien-discret" id="btn-reverifier"><svg><use href="#i-actualiser"/></svg> Retester toutes les chaînes</button>
+      <p class="discret petit">Flux publics issus de la liste libre iptv-org. Aucune vidéo n'est hébergée sur ce site.</p>
+    </footer>
   </main>
 
+  <!-- ========== Navigation du bas (mobile) ========== -->
+  <nav class="nav-bas" aria-label="Navigation principale">
+    <button data-vue="accueil" class="actif"><svg><use href="#i-maison"/></svg><span>Accueil</span></button>
+    <button data-vue="recherche"><svg><use href="#i-recherche"/></svg><span>Rechercher</span></button>
+    <button data-vue="maliste"><svg><use href="#i-coeur"/></svg><span>Ma liste</span></button>
+    <button data-vue="pays"><svg><use href="#i-globe"/></svg><span>Pays</span></button>
+  </nav>
+
+  <!-- ========== Panneau : choix du pays / thème / langue ========== -->
+  <div class="feuille" id="feuille" hidden role="dialog" aria-modal="true" aria-labelledby="feuille-titre">
+    <div class="feuille-fond" data-fermer></div>
+    <div class="feuille-boite">
+      <div class="feuille-poignee"></div>
+      <div class="feuille-tete">
+        <h2 id="feuille-titre">Que veux-tu regarder ?</h2>
+        <button class="btn-icone petit" data-fermer aria-label="Fermer"><svg><use href="#i-fermer"/></svg></button>
+      </div>
+      <div class="feuille-recherche">
+        <svg><use href="#i-recherche"/></svg>
+        <input id="feuille-champ" type="search" placeholder="Chercher un pays…" aria-label="Chercher un pays" autocomplete="off">
+      </div>
+      <div class="feuille-contenu" id="feuille-contenu"></div>
+    </div>
+  </div>
+
+  <!-- Petits messages en bas de l'écran -->
+  <div class="toasts" id="toasts" aria-live="polite"></div>
+
+  <script>window.CATALOGUE = {{ catalogue | tojson }};</script>
   <!-- hls.js (copie locale) : lit les flux .m3u8 dans les navigateurs qui ne le font pas tout seuls -->
   <script src="{{ url_for('static', filename='hls.min.js') }}"></script>
-  <script src="{{ url_for('static', filename='app.js') }}"></script>
+  <script src="{{ url_for('static', filename='app.js', v=version) }}"></script>
 </body>
 </html>

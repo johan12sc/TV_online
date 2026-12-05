@@ -10,6 +10,14 @@ Interface de télévision en direct (IPTV) à partir des playlists publiques de
   lien en `http://`, Referer/User-Agent exigé) passent par le serveur
   (`/relais`). C'est ce qui permet d'afficher beaucoup plus de chaînes.
 - Menu : pays, thèmes (films, sport, infos…) et langues (toutes les chaînes en français…)
+- Design « plateforme de streaming » pensé pour le mobile : bannière à la une,
+  rangées par catégorie, navigation en bas, panneau de choix du pays
+- Les chaînes apparaissent **pendant** le test, et chaque liste est gardée sur le
+  téléphone : changer de pays est instantané après la première visite
+- Chaîne en panne : retirée tout de suite, retestée par le serveur, et passage
+  automatique à la suivante
+- Ma liste (favoris), récemment regardées, précédente / suivante, image dans
+  l'image, partage, raccourcis clavier (N, P, F, M, L, /), installable comme une appli
 
 ## Lancer en local
 

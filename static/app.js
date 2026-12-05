@@ -1,219 +1,1187 @@
-// ---------- Éléments de la page ----------
-const video = document.getElementById("video");
-const message = document.getElementById("message");
-const listeEl = document.getElementById("chaines");
-const categoriesEl = document.getElementById("categories");
-const compteurEl = document.getElementById("compteur");
-const rechercheEl = document.getElementById("recherche");
-const paysEl = document.getElementById("pays");
-const reverifierEl = document.getElementById("reverifier");
-const nomEnCours = document.getElementById("nom-en-cours");
-const categorieEnCours = document.getElementById("categorie-en-cours");
-const logoEnCours = document.getElementById("logo-en-cours");
+"use strict";
+/* =========================================================
+   Télé en ligne — interface
+   ---------------------------------------------------------
+   1. Données et petits outils
+   2. Mémoire du téléphone (favoris, récents, listes en cache)
+   3. Chargement des chaînes (progressif : elles apparaissent pendant le test)
+   4. Affichage : bannière, catégories, rangées, grille
+   5. Lecteur : connexion, reconnexion, chaînes en panne
+   6. Panneau des pays, recherche, navigation, raccourcis
+   ========================================================= */
 
-// ---------- État ----------
-let chaines = [];          // chaînes vérifiées du pays choisi
-let totalPlaylist = 0;     // nombre de chaînes dans la playlist d'origine
-let categorie = "Toutes";  // filtre de catégorie actif
-let urlActive = null;      // flux en cours de lecture
-let hls = null;            // instance hls.js
-let aDemarre = false;      // la chaîne en cours a-t-elle affiché de l'image ?
-let chargement = 0;        // numéro du chargement en cours (pour ignorer les anciens)
-let reprises = 0;          // reconnexions automatiques d'affilée sur la chaîne en cours
-const MAX_REPRISES = 5;
+// ---------- 1. Données et petits outils ----------
+const CATALOGUE = window.CATALOGUE;
+const NOMS = new Map([...CATALOGUE.pays, ...CATALOGUE.themes, ...CATALOGUE.langues]);
+const TYPE = new Map([
+  ...CATALOGUE.pays.map(([c]) => [c, "pays"]),
+  ...CATALOGUE.themes.map(([c]) => [c, "theme"]),
+  ...CATALOGUE.langues.map(([c]) => [c, "langue"]),
+]);
+const ICONES_THEMES = {
+  animation: "🎨", kids: "🧸", movies: "🎬", series: "📺", sports: "⚽",
+  news: "📰", music: "🎵", documentary: "🌍", entertainment: "🎉", comedy: "😂",
+};
 
+// Catégories d'iptv-org traduites en français
+const TRADUCTIONS = {
+  general: "Généraliste", news: "Infos", entertainment: "Divertissement", movies: "Films",
+  series: "Séries", sports: "Sport", music: "Musique", kids: "Enfants", animation: "Animation",
+  documentary: "Documentaires", comedy: "Comédie", culture: "Culture", religious: "Religion",
+  lifestyle: "Art de vivre", business: "Économie", education: "Éducation", cooking: "Cuisine",
+  travel: "Voyage", outdoor: "Nature", science: "Sciences", family: "Famille", classic: "Classiques",
+  legislative: "Politique", auto: "Auto", shop: "Shopping", weather: "Météo", relax: "Détente",
+  public: "Service public", undefined: "Autres", autres: "Autres", "animé": "Animé",
+};
+// Ordre des rangées sur la page d'accueil
+const ORDRE_CATEGORIES = ["Animé", "Généraliste", "Infos", "Divertissement", "Films", "Séries",
+  "Sport", "Enfants", "Animation", "Musique", "Documentaires", "Comédie"];
+
+const ASTUCES = [
+  "On teste chaque chaîne une par une pour t'éviter les écrans noirs.",
+  "Les chaînes qui marchent apparaissent déjà juste en dessous 👇",
+  "Tu peux commencer à regarder sans attendre la fin du test.",
+  "La prochaine fois, cette liste s'ouvrira instantanément ⚡",
+  "Ajoute tes chaînes préférées à « Ma liste » avec le ♥.",
+  "Astuce : installe le site sur ton écran d'accueil, comme une vraie appli.",
+];
+
+const PAR_PAGE = 60;          // cartes ajoutées à chaque fois dans la grille
+const PAR_RANGEE = 24;        // cartes maximum par rangée
+const MAX_REPRISES = 5;       // reconnexions automatiques si le direct se coupe
+const MAX_SAUTS_AUTO = 3;     // chaînes en panne sautées automatiquement d'affilée
+const DELAI_ABANDON = 25000;  // ms : au-delà, une chaîne qui n'affiche rien est considérée en panne
+const DUREE_PANNE = 3 * 24 * 3600 * 1000;
+
+const $ = id => document.getElementById(id);
 const attendre = ms => new Promise(r => setTimeout(r, ms));
+const echapper = t => String(t ?? "").replace(/[&<>"']/g, c =>
+  ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const normaliser = t => t.normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase();
 
-// ---------- Chargement des chaînes depuis notre serveur Python ----------
-// Le serveur teste les flux ; tant qu'il n'a pas fini, on affiche l'avancement.
+function drapeau(code) {
+  if (TYPE.get(code) === "theme") return ICONES_THEMES[code] || "📺";
+  if (TYPE.get(code) === "langue") return "🗣️";
+  const iso = code === "uk" ? "GB" : code.toUpperCase();
+  return String.fromCodePoint(...[...iso].map(l => 127397 + l.charCodeAt(0)));
+}
+
+function teinte(texte) {
+  let h = 0;
+  for (const l of texte) h = (h * 31 + l.charCodeAt(0)) % 360;
+  return h;
+}
+
+function initiales(nom) {
+  const mots = nom.replace(/[^\p{L}\p{N} ]/gu, " ").split(" ").filter(Boolean);
+  if (!mots.length) return "TV";
+  if (mots.length === 1) return mots[0].slice(0, 3).toUpperCase();
+  return (mots[0][0] + mots[1][0]).toUpperCase();
+}
+
+function traduire(categorie) {
+  const cle = categorie.trim().toLowerCase();
+  return TRADUCTIONS[cle] || categorie.trim();
+}
+
+/** Ajoute à une chaîne ce qu'il faut pour l'afficher joliment. */
+function enrichir(c) {
+  let titre = c.nom;
+  let qualite = "";
+  const q = titre.match(/\((\d{3,4})[pi]\)/i);
+  if (q) {
+    const h = Number(q[1]);
+    qualite = h >= 2160 ? "4K" : h >= 1080 ? "FHD" : h >= 720 ? "HD" : "SD";
+  }
+  const pas24 = /\[not 24\/7\]/i.test(titre);
+  titre = titre.replace(/\(\d{3,4}[pi]\)/gi, "").replace(/\[[^\]]*\]/g, "")
+    .replace(/\s{2,}/g, " ").trim() || c.nom;
+  const cats = [...new Set((c.categorie || "Autres").split(";").map(traduire).filter(Boolean))];
+  return { ...c, titre, qualite, pas24, cats, teinte: teinte(titre) };
+}
+
+// Version courte d'une chaîne, pour la garder dans la mémoire du téléphone
+const resume = c => ({ url: c.url, lien: c.lien, nom: c.nom, logo: c.logo, categorie: c.categorie, mode: c.mode });
+
+// ---------- 2. Mémoire du téléphone ----------
+const stock = {
+  lire(cle, defaut) {
+    try { const v = localStorage.getItem("tv." + cle); return v ? JSON.parse(v) : defaut; }
+    catch { return defaut; }
+  },
+  ecrire(cle, valeur) {
+    try { localStorage.setItem("tv." + cle, JSON.stringify(valeur)); return true; }
+    catch { return false; }
+  },
+};
+
+let favoris = stock.lire("favoris", []);
+let recents = stock.lire("recents", []);
+let pannes = stock.lire("pannes", {});
+// On oublie les pannes trop anciennes : la chaîne a peut-être été réparée
+for (const [url, date] of Object.entries(pannes)) if (Date.now() - date > DUREE_PANNE) delete pannes[url];
+stock.ecrire("pannes", pannes);
+
+const estFavori = url => favoris.some(f => f.url === url);
+
+function basculerFavori(c) {
+  if (estFavori(c.url)) {
+    favoris = favoris.filter(f => f.url !== c.url);
+    toast(`Retirée de Ma liste`);
+  } else {
+    favoris.unshift(resume(c));
+    favoris = favoris.slice(0, 200);
+    toast(`♥ ${c.titre} ajoutée à Ma liste`);
+  }
+  stock.ecrire("favoris", favoris);
+  majBoutonFavori();
+  rendre({ doux: true });
+}
+
+function ajouterRecent(c) {
+  recents = [resume(c), ...recents.filter(r => r.url !== c.url)].slice(0, 15);
+  stock.ecrire("recents", recents);
+}
+
+function lireCacheListe(code) {
+  const cache = stock.lire("liste." + code, null);
+  return cache && Array.isArray(cache.chaines) ? cache : null;
+}
+
+function ecrireCacheListe(code, donnees) {
+  const ok = stock.ecrire("liste." + code, {
+    date: donnees.date, total: donnees.total, chaines: donnees.chaines.map(resume),
+  });
+  if (!ok) {
+    // Mémoire pleine : on libère les autres listes et on réessaie
+    Object.keys(localStorage).filter(k => k.startsWith("tv.liste.")).forEach(k => localStorage.removeItem(k));
+    stock.ecrire("liste." + code, { date: donnees.date, total: donnees.total, chaines: donnees.chaines.map(resume) });
+  }
+}
+
+// ---------- État de l'application ----------
+const etat = {
+  code: null,          // pays / thème / langue choisi
+  chaines: [],         // chaînes disponibles (enrichies)
+  total: 0,            // nombre de chaînes dans la liste d'origine
+  date: 0,             // date de la dernière vérification par le serveur
+  enTest: false,       // le serveur est en train de tester
+  depuisCache: false,  // on affiche une liste gardée sur le téléphone
+  progres: { fait: 0, total: 0, debut: 0 },
+  erreur: null,
+  vue: "accueil",      // accueil | categorie | recherche | maliste
+  categorie: null,
+  recherche: "",
+  grille: [], grilleAffichees: 0,
+  sequence: [],        // liste parcourue avec « précédent / suivant »
+  active: null,        // chaîne en cours de lecture
+  hls: null,
+  aDemarre: false, reprises: 0, essaiMedia: false, sautsAuto: 0,
+  minuteurs: [],
+  chargement: 0,
+};
+
+// ---------- Éléments de la page ----------
+const video = $("video");
+const corps = document.body;
+
+// ---------- 3. Chargement des chaînes ----------
+function appliquerListe(chaines, total, date) {
+  etat.chaines = chaines
+    .filter(c => !pannes[c.url])
+    .map(enrichir)
+    .sort((a, b) => a.titre.localeCompare(b.titre, "fr", { sensitivity: "base" }));
+  etat.total = total;
+  etat.date = date;
+}
+
 async function chargerPays(code, forcer = false) {
-  const numero = ++chargement;
-  chaines = [];
-  listeEl.innerHTML = "";
-  categoriesEl.innerHTML = "";
-  compteurEl.textContent = "Chargement…";
-  reverifierEl.disabled = true;
+  const numero = ++etat.chargement;
+  etat.code = code;
+  etat.erreur = null;
+  stock.ecrire("pays", code);
+  majBoutonPays();
+  if (etat.vue === "categorie") etat.vue = "accueil";
+  etat.categorie = null;
 
+  // 1) Liste gardée sur le téléphone : affichée tout de suite
+  const cache = forcer ? null : lireCacheListe(code);
+  etat.depuisCache = Boolean(cache);
+  if (cache) appliquerListe(cache.chaines, cache.total, cache.date);
+  else appliquerListe([], 0, 0);
+  etat.enTest = false;
+  etat.progres = { fait: 0, total: 0, debut: 0 };
+  rendre();
+  if (!etat.active) window.scrollTo({ top: 0 });
+
+  // 2) On demande la liste à jour au serveur
+  let recues = 0;
+  const partielles = [];
+  let dernierRendu = 0;
   try {
-    while (true) {
-      const reponse = await fetch(`/api/chaines?pays=${code}${forcer ? "&forcer=1" : ""}`);
+    for (;;) {
+      const adresse = `/api/chaines?pays=${encodeURIComponent(code)}&depuis=${recues}${forcer ? "&forcer=1" : ""}`;
+      const reponse = await fetch(adresse);
       const donnees = await reponse.json();
-      if (numero !== chargement) return;  // l'utilisateur a changé de pays entre-temps
-      if (!reponse.ok) throw new Error(donnees.erreur || "Erreur");
+      if (numero !== etat.chargement) return;  // l'utilisateur a changé de pays entre-temps
+      if (!reponse.ok) throw new Error(donnees.erreur || "Le serveur ne répond pas");
 
       if (donnees.etat === "pret") {
-        chaines = donnees.chaines;
-        totalPlaylist = donnees.total;
-        break;
+        etat.enTest = false;
+        etat.depuisCache = false;
+        appliquerListe(donnees.chaines, donnees.total, donnees.date);
+        ecrireCacheListe(code, donnees);
+        rendre({ doux: true });
+        return;
       }
-      forcer = false;  // la vérification est lancée, on ne fait plus que suivre
-      compteurEl.textContent = donnees.total
-        ? `Test des chaînes… ${donnees.fait} / ${donnees.total}`
-        : "Téléchargement de la playlist…";
-      await attendre(1000);
+
+      // Tests en cours : on affiche déjà les chaînes validées
+      forcer = false;
+      recues = donnees.recues;
+      partielles.push(...donnees.chaines);
+      etat.enTest = true;
+      if (donnees.total && !etat.progres.debut) etat.progres.debut = Date.now();
+      etat.progres.fait = donnees.fait;
+      etat.progres.total = donnees.total;
+
+      const maintenant = Date.now();
+      if (etat.depuisCache) {
+        if (!dernierRendu) { rendre({ doux: true }); dernierRendu = maintenant; }  // affiche « mise à jour… »
+      } else if ((donnees.chaines.length || !dernierRendu) && maintenant - dernierRendu > 2500) {
+        appliquerListe(partielles, donnees.total, 0);
+        rendre({ doux: true });
+        dernierRendu = maintenant;
+      } else {
+        majPreparation();
+      }
+      await attendre(1200);
     }
   } catch (erreur) {
-    if (numero === chargement) compteurEl.textContent = erreur.message;
-    reverifierEl.disabled = false;
-    return;
+    if (numero !== etat.chargement) return;
+    etat.enTest = false;
+    if (partielles.length && !etat.depuisCache) appliquerListe(partielles, etat.progres.total, 0);
+    if (!etat.chaines.length) etat.erreur = erreur.message;
+    else toast("Mise à jour impossible pour le moment");
+    rendre({ doux: true });
   }
-
-  reverifierEl.disabled = false;
-  categorie = "Toutes";
-  afficherCategories();
-  afficherChaines();
 }
 
-// ---------- Boutons de catégories ----------
-function afficherCategories() {
-  // Une chaîne peut avoir plusieurs catégories séparées par ";"
-  const noms = new Set();
-  chaines.forEach(c => c.categorie.split(";").forEach(n => noms.add(n)));
-  // « Animé » est placé juste après « Toutes » pour être trouvé facilement
-  const autres = [...noms].filter(n => n !== "Animé").sort();
-  const liste = ["Toutes", ...(noms.has("Animé") ? ["Animé"] : []), ...autres];
-
-  categoriesEl.innerHTML = "";
-  liste.forEach(nom => {
-    const bouton = document.createElement("button");
-    bouton.textContent = nom;
-    bouton.classList.toggle("actif", nom === categorie);
-    bouton.onclick = () => {
-      categorie = nom;
-      afficherCategories();
-      afficherChaines();
-    };
-    categoriesEl.appendChild(bouton);
+// ---------- 4. Affichage ----------
+function categoriesDisponibles() {
+  const compte = new Map();
+  etat.chaines.forEach(c => c.cats.forEach(n => compte.set(n, (compte.get(n) || 0) + 1)));
+  return [...compte.entries()].sort((a, b) => {
+    const ia = ORDRE_CATEGORIES.indexOf(a[0]), ib = ORDRE_CATEGORIES.indexOf(b[0]);
+    if (a[0] === "Autres") return 1;
+    if (b[0] === "Autres") return -1;
+    if (ia !== -1 || ib !== -1) return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+    return b[1] - a[1];
   });
 }
 
-// ---------- Liste des chaînes (avec recherche + filtre) ----------
-function afficherChaines() {
-  const texte = rechercheEl.value.trim().toLowerCase();
-  const visibles = chaines.filter(c =>
-    (categorie === "Toutes" || c.categorie.split(";").includes(categorie)) &&
-    c.nom.toLowerCase().includes(texte)
+/** Redessine la page. doux = on garde la position de défilement des rangées. */
+function rendre({ doux = false } = {}) {
+  majNavigation();
+  majAccroche();
+  rendreFiltres();
+  majPreparation();
+  majPied();
+
+  const enGrille = etat.vue !== "accueil";
+  $("rangees").hidden = enGrille;
+  $("vue-grille").hidden = !enGrille;
+  $("vide").hidden = true;
+
+  if (etat.erreur) {
+    $("rangees").hidden = true;
+    $("vue-grille").hidden = true;
+    afficherVide("⚠️", "Impossible de charger les chaînes", etat.erreur,
+      "Réessayer", () => chargerPays(etat.code));
+    return;
+  }
+  if (enGrille) rendreGrille(doux);
+  else rendreRangees(doux);
+}
+
+// Bannière d'accueil : une chaîne « à la une », différente chaque jour
+function chaineVedette() {
+  const candidates = etat.chaines.filter(c => c.logo && (c.qualite === "FHD" || c.qualite === "HD"));
+  const generalistes = candidates.filter(c => c.cats.includes("Généraliste") || c.cats.includes("Infos"));
+  const liste = generalistes.length ? generalistes : candidates.length ? candidates : etat.chaines;
+  if (!liste.length) return null;
+  const jour = Math.floor(Date.now() / 86400000);
+  return liste[(jour + teinte(etat.code || "")) % liste.length];
+}
+
+function majAccroche() {
+  const lecture = Boolean(etat.active);
+  $("lecteur").hidden = !lecture;
+  $("accroche").hidden = lecture;
+  corps.classList.toggle("lecture-active", lecture);
+  if (lecture) return;
+
+  const vedette = chaineVedette();
+  const nomListe = NOMS.get(etat.code) || "";
+  const fond = $("accroche-fond");
+  const logo = $("accroche-logo");
+  const bouton = $("accroche-regarder");
+
+  $("accroche").classList.toggle("compacte", !vedette);
+  if (!vedette) {
+    fond.dataset.url = "";
+    $("accroche-titre").textContent = "La télé en direct, partout.";
+    $("accroche-sous-titre").textContent = etat.enTest || !etat.date
+      ? `On prépare les chaînes « ${nomListe} »… ça ne prend qu'un instant.`
+      : "Des centaines de chaînes testées en continu. Choisis, appuie, regarde.";
+    bouton.disabled = true;
+    logo.hidden = true;
+    fond.innerHTML = "";
+    fond.style.setProperty("--teinte", 350);
+    return;
+  }
+
+  $("accroche-titre").textContent = vedette.titre;
+  $("accroche-sous-titre").textContent =
+    `${vedette.cats.join(" · ")}${vedette.qualite ? " · " + vedette.qualite : ""} — en direct maintenant. ` +
+    `${etat.chaines.length} chaînes disponibles · ${nomListe}.`;
+  bouton.disabled = false;
+  bouton.onclick = () => lire(vedette, etat.chaines);
+  fond.style.setProperty("--teinte", vedette.teinte);
+  if (fond.dataset.url !== vedette.url) {
+    fond.dataset.url = vedette.url;
+    fond.innerHTML = "";
+    const img = new Image();
+    img.alt = "";
+    img.referrerPolicy = "no-referrer";
+    img.onerror = () => img.remove();
+    img.src = vedette.logo;
+    fond.appendChild(img);
+    logo.hidden = false;
+    logo.referrerPolicy = "no-referrer";
+    logo.onerror = () => { logo.hidden = true; };
+    logo.src = vedette.logo;
+  }
+}
+
+function rendreFiltres() {
+  const boite = $("filtres");
+  boite.innerHTML = "";
+  if (!etat.chaines.length || etat.vue === "maliste" || etat.vue === "recherche") return;
+  const puce = (libelle, compte, actif, action) => {
+    const b = document.createElement("button");
+    b.className = "puce" + (actif ? " actif" : "");
+    b.setAttribute("role", "tab");
+    b.setAttribute("aria-selected", actif);
+    b.innerHTML = echapper(libelle) + (compte ? `<small>${compte}</small>` : "");
+    b.onclick = action;
+    boite.appendChild(b);
+    return b;
+  };
+  puce("Tout", etat.chaines.length, etat.vue === "accueil", () => allerA("accueil"));
+  if (favoris.length) puce("♥ Ma liste", 0, false, () => allerA("maliste"));
+  for (const [nom, compte] of categoriesDisponibles()) {
+    const b = puce(nom, compte, etat.vue === "categorie" && etat.categorie === nom,
+      () => ouvrirCategorie(nom));
+    if (etat.vue === "categorie" && etat.categorie === nom) {
+      requestAnimationFrame(() => b.scrollIntoView({ inline: "center", block: "nearest" }));
+    }
+  }
+}
+
+// --- Carte d'une chaîne ---
+function creerCarte(c, liste) {
+  const b = document.createElement("button");
+  b.className = "carte" + (etat.active && etat.active.url === c.url ? " actif" : "");
+  b.dataset.url = c.url;
+  b.setAttribute("aria-label", `Regarder ${c.titre}`);
+  const enLecture = etat.active && etat.active.url === c.url;
+  b.innerHTML = `
+    <div class="carte-visuel" style="--teinte:${c.teinte}">
+      <span class="carte-initiales"${c.logo ? " hidden" : ""}>${echapper(initiales(c.titre))}</span>
+      ${c.qualite ? `<span class="badge ${c.qualite === "FHD" ? "fhd" : c.qualite === "4K" ? "uhd" : ""}">${c.qualite}</span>` : ""}
+      <span class="carte-direct${enLecture ? " lecture" : ""}">${enLecture ? "▶ EN COURS" : "DIRECT"}</span>
+      ${estFavori(c.url) ? `<span class="carte-coeur"><svg><use href="#i-coeur-plein"/></svg></span>` : ""}
+    </div>
+    <div class="carte-nom">${echapper(c.titre)}</div>
+    <div class="carte-meta">${echapper(c.cats.join(" · "))}${c.pas24 ? " · horaires limités" : ""}</div>`;
+  if (c.logo) {
+    const img = document.createElement("img");
+    img.alt = "";
+    img.loading = "lazy";
+    img.decoding = "async";
+    img.referrerPolicy = "no-referrer";
+    img.onerror = () => { img.remove(); b.querySelector(".carte-initiales").hidden = false; };
+    img.src = c.logo;
+    b.querySelector(".carte-visuel").prepend(img);
+  }
+  b.onclick = () => lire(c, liste);
+  return b;
+}
+
+function creerRangee(titre, liste, { voirTout = null, cle = titre, compte = true } = {}) {
+  const section = document.createElement("section");
+  section.className = "rangee";
+  section.dataset.cle = cle;
+  const tete = document.createElement("div");
+  tete.className = "rangee-tete";
+  tete.innerHTML = `<h3>${echapper(titre)}${compte ? `<small>${liste.length}</small>` : ""}</h3>`;
+  if (voirTout && liste.length > 6) {
+    const lien = document.createElement("button");
+    lien.className = "voir-tout";
+    lien.innerHTML = `Tout voir <svg><use href="#i-droite"/></svg>`;
+    lien.onclick = voirTout;
+    tete.appendChild(lien);
+  }
+  const piste = document.createElement("div");
+  piste.className = "piste";
+  liste.slice(0, PAR_RANGEE).forEach(c => piste.appendChild(creerCarte(c, liste)));
+  if (voirTout && liste.length > PAR_RANGEE) {
+    const plus = document.createElement("button");
+    plus.className = "carte carte-plus";
+    plus.innerHTML = `<div class="carte-visuel"><svg><use href="#i-droite"/></svg>+${liste.length - PAR_RANGEE} chaînes</div>`;
+    plus.onclick = voirTout;
+    piste.appendChild(plus);
+  }
+  // Flèches (ordinateur)
+  const fleche = (sens) => {
+    const f = document.createElement("button");
+    f.className = "fleche " + (sens < 0 ? "gauche" : "droite");
+    f.setAttribute("aria-label", sens < 0 ? "Défiler à gauche" : "Défiler à droite");
+    f.innerHTML = `<svg><use href="#i-${sens < 0 ? "gauche" : "droite"}"/></svg>`;
+    f.onclick = () => piste.scrollBy({ left: sens * piste.clientWidth * 0.85, behavior: "smooth" });
+    return f;
+  };
+  section.append(tete, piste, fleche(-1), fleche(1));
+  return section;
+}
+
+function rendreSquelettes(boite, nombre = 3) {
+  for (let r = 0; r < nombre; r++) {
+    const section = document.createElement("section");
+    section.className = "rangee";
+    section.innerHTML = `<div class="squelette-titre"></div><div class="piste">${
+      `<div class="carte squelette"><div class="carte-visuel"></div><div class="carte-nom"></div><div class="carte-meta"></div></div>`.repeat(8)
+    }</div>`;
+    boite.appendChild(section);
+  }
+}
+
+function rendreRangees(doux) {
+  const boite = $("rangees");
+  // On garde la position de défilement de chaque rangée
+  const positions = {};
+  if (doux) boite.querySelectorAll(".rangee").forEach(r => {
+    positions[r.dataset.cle] = r.querySelector(".piste").scrollLeft;
+  });
+  boite.innerHTML = "";
+
+  if (etat.depuisCache && etat.enTest) {
+    const maj = document.createElement("div");
+    maj.className = "maj";
+    maj.innerHTML = `<span class="anneau"></span> Mise à jour des chaînes en arrière-plan…`;
+    boite.appendChild(maj);
+  }
+
+  const actuelles = new Map(etat.chaines.map(c => [c.url, c]));
+  const versActuelle = c => actuelles.get(c.url) || enrichir(c);
+
+  if (recents.length) {
+    boite.appendChild(creerRangee("Regardées récemment", recents.map(versActuelle), { cle: "recents", compte: false }));
+  }
+  if (favoris.length) {
+    boite.appendChild(creerRangee("Ma liste", favoris.map(versActuelle), { cle: "favoris", voirTout: () => allerA("maliste") }));
+  }
+
+  if (!etat.chaines.length) {
+    if (etat.enTest || !etat.date) rendreSquelettes(boite);
+    else afficherVide("📡", "Aucune chaîne disponible pour le moment",
+      "Les chaînes de cette liste ne répondent pas en ce moment. Essaie un autre pays ou un thème.",
+      "Choisir un autre pays", ouvrirFeuille);
+    return;
+  }
+
+  const hd = etat.chaines.filter(c => c.qualite === "FHD" || c.qualite === "4K");
+  if (hd.length >= 6) {
+    boite.appendChild(creerRangee("En haute définition", avecLogoDabord(hd), { cle: "hd" }));
+  }
+  categoriesDisponibles().slice(0, 25).forEach(([nom]) => {
+    const liste = avecLogoDabord(etat.chaines.filter(c => c.cats.includes(nom)));
+    boite.appendChild(creerRangee(nom, liste, { cle: "cat-" + nom, voirTout: () => ouvrirCategorie(nom) }));
+  });
+
+  if (doux) boite.querySelectorAll(".rangee").forEach(r => {
+    if (positions[r.dataset.cle]) r.querySelector(".piste").scrollLeft = positions[r.dataset.cle];
+    r.style.animation = "none";
+  });
+}
+
+// Dans les rangées, les chaînes avec un logo passent devant (c'est plus joli)
+const avecLogoDabord = liste => [...liste].sort((a, b) => Boolean(b.logo) - Boolean(a.logo));
+
+// --- Grille : catégorie, recherche, Ma liste ---
+function listeDeLaGrille() {
+  if (etat.vue === "maliste") {
+    const actuelles = new Map(etat.chaines.map(c => [c.url, c]));
+    return favoris.map(f => actuelles.get(f.url) || enrichir(f));
+  }
+  if (etat.vue === "categorie") return etat.chaines.filter(c => c.cats.includes(etat.categorie));
+  const q = normaliser(etat.recherche.trim());
+  if (!q) return etat.chaines;
+  return etat.chaines.filter(c => normaliser(c.titre + " " + c.cats.join(" ")).includes(q));
+}
+
+function rendreGrille(doux) {
+  const liste = listeDeLaGrille();
+  const titres = { maliste: "Ma liste", recherche: etat.recherche.trim() ? `Résultats pour « ${etat.recherche.trim()} »` : "Toutes les chaînes" };
+  $("grille-titre").textContent = etat.vue === "categorie" ? etat.categorie : titres[etat.vue];
+  $("grille-compte").textContent = `${liste.length} chaîne${liste.length > 1 ? "s" : ""}`;
+  $("grille-retour").hidden = etat.vue === "recherche";
+
+  etat.grille = liste;
+  const deja = doux ? Math.max(etat.grilleAffichees, PAR_PAGE) : PAR_PAGE;
+  etat.grilleAffichees = 0;
+  $("grille").innerHTML = "";
+  ajouterALaGrille(deja);
+
+  if (!liste.length) {
+    $("vue-grille").hidden = etat.vue !== "recherche";
+    if (etat.vue === "maliste") {
+      afficherVide("♡", "Ta liste est vide",
+        "Appuie sur le ♥ pendant que tu regardes une chaîne pour la retrouver ici, quel que soit le pays.",
+        "Découvrir les chaînes", () => allerA("accueil"));
+    } else if (etat.vue === "recherche" && etat.chaines.length) {
+      afficherVide("🔍", "Aucune chaîne trouvée",
+        `Rien ne correspond à « ${etat.recherche.trim()} » dans ${NOMS.get(etat.code)}. Essaie un autre mot ou un autre pays.`,
+        "Changer de pays", ouvrirFeuille);
+    } else if (etat.enTest) {
+      rendreSquelettesGrille();
+    }
+  }
+}
+
+function rendreSquelettesGrille() {
+  $("vue-grille").hidden = false;
+  $("grille").innerHTML = `<div class="carte squelette"><div class="carte-visuel"></div><div class="carte-nom"></div><div class="carte-meta"></div></div>`.repeat(12);
+}
+
+function ajouterALaGrille(nombre = PAR_PAGE) {
+  const grille = $("grille");
+  const fin = Math.min(etat.grille.length, etat.grilleAffichees + nombre);
+  const morceau = document.createDocumentFragment();
+  for (let i = etat.grilleAffichees; i < fin; i++) morceau.appendChild(creerCarte(etat.grille[i], etat.grille));
+  grille.appendChild(morceau);
+  etat.grilleAffichees = fin;
+}
+
+// Quand on arrive en bas de la grille, on ajoute la suite
+new IntersectionObserver(entrees => {
+  if (entrees[0].isIntersecting && !$("vue-grille").hidden && etat.grilleAffichees < etat.grille.length) {
+    ajouterALaGrille();
+  }
+}, { rootMargin: "600px" }).observe($("sentinelle"));
+
+function afficherVide(icone, titre, texte, bouton, action) {
+  const boite = $("vide");
+  boite.hidden = false;
+  boite.innerHTML = `<div class="vide-icone" style="font-size:1.8rem">${echapper(icone)}</div>
+    <h3>${echapper(titre)}</h3><p>${echapper(texte)}</p>`;
+  if (bouton) {
+    const b = document.createElement("button");
+    b.className = "btn btn-accent";
+    b.textContent = bouton;
+    b.onclick = action;
+    boite.appendChild(b);
+  }
+}
+
+// --- Carte « On prépare tes chaînes » ---
+let minuteurAstuce = null;
+let indexAstuce = 0;
+
+function majPreparation() {
+  const visible = etat.enTest && !etat.depuisCache;
+  $("preparation").hidden = !visible;
+  if (!visible) {
+    clearInterval(minuteurAstuce);
+    minuteurAstuce = null;
+    return;
+  }
+  const { fait, total, debut } = etat.progres;
+  const ratio = total ? fait / total : 0;
+  $("progression-barre").style.strokeDashoffset = 276.46 * (1 - ratio);
+  $("progression-pourcent").textContent = Math.round(ratio * 100) + "%";
+
+  const prets = etat.chaines.length;
+  $("preparation-titre").textContent = prets
+    ? `${prets} chaîne${prets > 1 ? "s" : ""} déjà prête${prets > 1 ? "s" : ""} — tu peux regarder !`
+    : "On prépare tes chaînes";
+
+  $("etape-1").className = total ? "fait" : "en-cours";
+  $("etape-2").className = total ? "en-cours" : "";
+  let detail = "";
+  if (total) {
+    detail = `(${fait} / ${total})`;
+    const ecoule = (Date.now() - debut) / 1000;
+    if (fait > 10 && ecoule > 2) {
+      const restant = Math.round((total - fait) / (fait / ecoule));
+      detail += restant > 60 ? ` · encore ~${Math.ceil(restant / 60)} min` : restant > 3 ? ` · encore ~${restant} s` : " · presque fini…";
+    }
+  }
+  $("etape-2-detail").textContent = detail;
+
+  if (!minuteurAstuce) {
+    const montrer = () => {
+      const a = $("astuce");
+      a.textContent = ASTUCES[indexAstuce++ % ASTUCES.length];
+      a.style.animation = "none";
+      void a.offsetWidth;  // relance l'animation d'apparition
+      a.style.animation = "";
+    };
+    montrer();
+    minuteurAstuce = setInterval(montrer, 4500);
+  }
+}
+
+function majPied() {
+  let texte = "";
+  if (etat.date && etat.chaines.length) {
+    const minutes = Math.round((Date.now() / 1000 - etat.date) / 60);
+    const quand = minutes < 2 ? "à l'instant" : minutes < 60 ? `il y a ${minutes} min` : `il y a ${Math.round(minutes / 60)} h`;
+    texte = `${etat.chaines.length} chaînes en ligne sur ${etat.total} · vérifiées ${quand}`;
+  }
+  $("pied-etat").textContent = texte;
+  $("btn-reverifier").disabled = etat.enTest;
+}
+
+// ---------- 5. Lecteur ----------
+function effacerMinuteurs() {
+  etat.minuteurs.forEach(clearTimeout);
+  etat.minuteurs = [];
+}
+
+function detruireFlux() {
+  effacerMinuteurs();
+  if (etat.hls) { etat.hls.destroy(); etat.hls = null; }
+  video.onerror = null;
+}
+
+function afficherVoile({ titre, texte = "", erreur = false, boutons = [] }) {
+  const voile = $("voile");
+  voile.hidden = false;
+  voile.classList.toggle("erreur", erreur);
+  $("voile-titre").textContent = titre;
+  $("voile-texte").textContent = texte;
+  const boite = $("voile-boutons");
+  boite.innerHTML = "";
+  boutons.forEach(({ libelle, action, principal }) => {
+    const b = document.createElement("button");
+    b.className = "btn " + (principal ? "btn-accent" : "btn-verre");
+    b.textContent = libelle;
+    b.onclick = action;
+    boite.appendChild(b);
+  });
+  return boite;
+}
+
+function cacherVoile() { $("voile").hidden = true; }
+
+function remplirVignette(boite, c) {
+  boite.innerHTML = "";
+  boite.style.background = `radial-gradient(120% 120% at 30% 0%, hsl(${c.teinte} 55% 32%), hsl(${c.teinte} 45% 13%) 70%)`;
+  if (c.logo) {
+    const img = new Image();
+    img.alt = "";
+    img.referrerPolicy = "no-referrer";
+    img.onerror = () => { boite.textContent = initiales(c.titre); };
+    img.src = c.logo;
+    boite.appendChild(img);
+  } else {
+    boite.textContent = initiales(c.titre);
+  }
+}
+
+/** Lance une chaîne. liste = la liste dans laquelle on navigue ensuite (précédent / suivant). */
+function lire(c, liste = null) {
+  // Si la chaîne est dans la liste actuelle, on prend sa version à jour (lien du relais…)
+  c = etat.chaines.find(x => x.url === c.url) || c;
+  if (liste && liste.length) etat.sequence = liste;
+  else if (!etat.sequence.length) etat.sequence = etat.chaines;
+
+  const nouvelle = !etat.active || etat.active.url !== c.url;
+  etat.active = c;
+  etat.aDemarre = false;
+  etat.reprises = 0;
+
+  $("lecture-nom").textContent = c.titre;
+  $("lecture-meta").textContent = [c.cats.join(" · "), c.qualite, c.pas24 ? "horaires limités" : ""]
+    .filter(Boolean).join(" · ");
+  remplirVignette($("lecture-logo"), c);
+  majBoutonFavori();
+  majAccroche();
+  majCartesActives();
+  majSessionMedia(c);
+  document.title = `${c.titre} · Télé en ligne`;
+
+  demarrerFlux(c);
+  if (nouvelle) window.scrollTo({ top: 0, behavior: "smooth" });
+  $("barre").classList.add("opaque");
+}
+
+function demarrerFlux(c, reconnexion = false) {
+  detruireFlux();
+  etat.essaiMedia = false;
+  remplirVignette($("voile-logo"), c);
+  afficherVoile({
+    titre: reconnexion ? "Reconnexion…" : `Connexion à ${c.titre}…`,
+    texte: reconnexion ? "Le direct s'est coupé, on le relance pour toi." : "Le direct arrive dans un instant.",
+  });
+
+  // Messages qui rassurent pendant l'attente, puis abandon si rien n'arrive
+  etat.minuteurs.push(
+    setTimeout(() => { if (!etat.aDemarre) $("voile-texte").textContent = "Le flux met un peu plus de temps que d'habitude… on insiste 💪"; }, 6000),
+    setTimeout(() => {
+      if (etat.aDemarre) return;
+      $("voile-texte").textContent = "Cette chaîne est lente à démarrer.";
+      const boite = $("voile-boutons");
+      if (!boite.children.length) {
+        const b = document.createElement("button");
+        b.className = "btn btn-verre";
+        b.textContent = "Passer à la suivante";
+        b.onclick = () => changerChaine(1);
+        boite.appendChild(b);
+      }
+    }, 13000),
+    setTimeout(() => { if (!etat.aDemarre) enPanne(c); }, DELAI_ABANDON),
   );
 
-  compteurEl.textContent =
-    `${visibles.length} chaîne(s) · ${chaines.length} en ligne sur ${totalPlaylist}`;
-  listeEl.innerHTML = "";
+  const source = c.lien || c.url;
+  if (window.Hls && Hls.isSupported()) {
+    // Chrome, Firefox, Edge, Android : hls.js lit le .m3u8
+    const hls = etat.hls = new Hls({
+      capLevelToPlayerSize: true,     // pas de 1080p sur un petit écran : moins de données, démarrage plus rapide
+      maxBufferLength: 20,
+      backBufferLength: 30,
+      manifestLoadingTimeOut: 12000,
+      manifestLoadingMaxRetry: 1,
+      levelLoadingTimeOut: 12000,
+      fragLoadingTimeOut: 20000,
+      startFragPrefetch: true,
+    });
+    hls.loadSource(source);
+    hls.attachMedia(video);
+    hls.on(Hls.Events.MANIFEST_PARSED, () => jouer());
+    hls.on(Hls.Events.ERROR, (evenement, donnees) => {
+      if (!donnees.fatal || hls !== etat.hls) return;
+      if (donnees.type === Hls.ErrorTypes.MEDIA_ERROR && !etat.essaiMedia) {
+        etat.essaiMedia = true;  // une erreur de décodage se répare souvent toute seule
+        hls.recoverMediaError();
+        return;
+      }
+      enPanne(c);
+    });
+  } else if (video.canPlayType("application/vnd.apple.mpegurl")) {
+    // Safari / iPhone : le navigateur lit le HLS tout seul
+    video.src = source;
+    video.onerror = () => enPanne(c);
+    jouer();
+  } else {
+    enPanne(c);
+  }
+}
 
-  visibles.forEach(chaine => {
-    const li = document.createElement("li");
-    li.classList.toggle("actif", chaine.url === urlActive);
-
-    const vignette = document.createElement("div");
-    vignette.className = "vignette";
-    const lettre = chaine.nom.charAt(0).toUpperCase();
-    if (chaine.logo) {
-      const img = document.createElement("img");
-      img.src = chaine.logo;
-      img.alt = "";
-      img.loading = "lazy";
-      img.referrerPolicy = "no-referrer";
-      img.onerror = () => { vignette.textContent = lettre; };  // logo cassé -> on affiche la lettre
-      vignette.appendChild(img);
-    } else {
-      vignette.textContent = lettre;
-    }
-
-    const bloc = document.createElement("div");
-    bloc.className = "texte";
-    const nom = document.createElement("div");
-    nom.className = "nom";
-    nom.textContent = chaine.nom;
-    const cat = document.createElement("div");
-    cat.className = "discret";
-    cat.textContent = chaine.categorie.replaceAll(";", " · ");
-    bloc.append(nom, cat);
-
-    li.append(vignette, bloc);
-    li.onclick = () => lire(chaine);
-    listeEl.appendChild(li);
+function jouer() {
+  video.play().catch(() => {
+    // Lecture automatique avec le son refusée par le navigateur : on coupe le son et on réessaie
+    video.muted = true;
+    video.play().then(() => toast("🔇 Son coupé par ton navigateur : appuie sur le haut-parleur"))
+      .catch(() => {
+        // Le flux est là : c'est le navigateur qui attend un geste. Surtout pas « en panne ».
+        effacerMinuteurs();
+        $("voile-titre").textContent = "Prêt !";
+        $("voile-texte").textContent = "Appuie pour lancer la lecture.";
+        afficherBoutonLecture();
+      });
   });
 }
 
-// ---------- Lecture d'une chaîne ----------
-function afficherMessage(texte) {
-  message.textContent = texte;
-  message.hidden = !texte;
+function afficherBoutonLecture() {
+  const boite = $("voile-boutons");
+  boite.innerHTML = "";
+  const b = document.createElement("button");
+  b.className = "btn btn-principal";
+  b.innerHTML = `<svg><use href="#i-lecture"/></svg> Lecture`;
+  b.onclick = () => video.play().catch(() => {});
+  boite.appendChild(b);
 }
 
-// Dès que l'image s'affiche, on sait que la chaîne fonctionne
+// L'image s'affiche : la chaîne fonctionne
 video.addEventListener("playing", () => {
-  aDemarre = true;
-  reprises = 0;  // l'image est revenue : on remet le compteur de reconnexions à zéro
-  afficherMessage("");
+  if (!etat.active) return;
+  const premiereFois = !etat.aDemarre;
+  etat.aDemarre = true;
+  etat.reprises = 0;
+  etat.sautsAuto = 0;
+  effacerMinuteurs();
+  cacherVoile();
+  if (premiereFois) ajouterRecent(etat.active);
 });
 
-// reconnexion = true quand on relance tout seul une chaîne qui s'est coupée
-function lire(chaine, reconnexion = false) {
-  urlActive = chaine.url;
-  if (!reconnexion) { aDemarre = false; reprises = 0; }
-  nomEnCours.textContent = chaine.nom;
-  categorieEnCours.textContent = chaine.categorie.replaceAll(";", " · ");
-  logoEnCours.hidden = !chaine.logo;
-  if (chaine.logo) logoEnCours.src = chaine.logo;
-  afficherChaines();
-  afficherMessage(reconnexion ? "Reconnexion…" : "Connexion au flux…");
+/** Une chaîne ne passe pas. */
+function enPanne(c) {
+  if (!etat.active || c.url !== etat.active.url) return;
+  detruireFlux();
 
-  // On arrête proprement le flux précédent
-  if (hls) { hls.destroy(); hls = null; }
-
-  if (window.Hls && Hls.isSupported()) {
-    // Cas général (Chrome, Firefox, Edge) : hls.js lit le .m3u8
-    hls = new Hls();
-    hls.loadSource(chaine.lien || chaine.url);  // lien direct ou via notre relais
-    hls.attachMedia(video);
-    hls.on(Hls.Events.MANIFEST_PARSED, () => video.play().catch(() => {}));
-    hls.on(Hls.Events.ERROR, (evenement, donnees) => {
-      if (donnees.fatal) {
-        hls.destroy();
-        hls = null;
-        enPanne(chaine);
-      }
-    });
-  } else {
-    // Safari / iPhone : le navigateur lit le HLS tout seul
-    video.src = chaine.lien || chaine.url;
-    video.onerror = () => enPanne(chaine);
-    video.play().catch(() => {});
-  }
-}
-
-// ---------- Une chaîne ne passe pas ----------
-function enPanne(chaine) {
-  if (chaine.url !== urlActive) return;
-
-  if (aDemarre) {
+  if (etat.aDemarre) {
     // Elle marchait puis s'est coupée (souvent pendant une pub) : on se reconnecte tout seul
-    if (reprises < MAX_REPRISES) {
-      reprises++;
-      afficherMessage("Reconnexion…");
-      setTimeout(() => { if (chaine.url === urlActive) lire(chaine, true); }, 1500);
+    if (etat.reprises < MAX_REPRISES) {
+      etat.reprises++;
+      afficherVoile({ titre: "Reconnexion…", texte: "Le direct s'est coupé, on le relance pour toi." });
+      etat.minuteurs.push(setTimeout(() => {
+        if (etat.active && etat.active.url === c.url) demarrerFlux(c, true);
+      }, 1500));
       return;
     }
-    afficherMessage("Le flux s'est interrompu. Clique à nouveau sur la chaîne pour relancer.");
+    afficherVoile({
+      titre: "Le direct s'est interrompu", erreur: true,
+      texte: "La chaîne a du mal à diffuser en ce moment.",
+      boutons: [
+        { libelle: "Relancer", principal: true, action: () => lire(c) },
+        { libelle: "Chaîne suivante", action: () => changerChaine(1) },
+      ],
+    });
     return;
   }
 
-  // Elle n'a jamais démarré : on la retire de la liste et on prévient le serveur
-  chaines = chaines.filter(c => c.url !== chaine.url);
-  urlActive = null;
-  afficherCategories();
-  afficherChaines();
-  afficherMessage(`« ${chaine.nom} » ne répond pas : elle a été retirée de la liste.`);
+  // Elle n'a jamais démarré : on la retire tout de suite et on prévient le serveur
+  const suivante = chaineVoisine(c, 1);
+  pannes[c.url] = Date.now();
+  stock.ecrire("pannes", pannes);
+  etat.chaines = etat.chaines.filter(x => x.url !== c.url);
+  etat.sequence = etat.sequence.filter(x => x.url !== c.url);
   fetch("/api/signaler", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ url: chaine.url }),
+    body: JSON.stringify({ url: c.url }),
   }).catch(() => {});
+  rendre({ doux: true });
+
+  const boutons = [{ libelle: "Réessayer", action: () => { delete pannes[c.url]; stock.ecrire("pannes", pannes); lire(c); } }];
+  if (suivante && suivante.url !== c.url) {
+    boutons.unshift({ libelle: `Chaîne suivante`, principal: true, action: () => lire(suivante) });
+  }
+  afficherVoile({
+    titre: "Chaîne indisponible", erreur: true,
+    texte: `« ${c.titre} » ne diffuse pas en ce moment. On l'a retirée de ta liste.`,
+    boutons,
+  });
+
+  // On passe tout seul à la suivante (quelques fois d'affilée maximum)
+  if (suivante && suivante.url !== c.url && etat.sautsAuto < MAX_SAUTS_AUTO) {
+    let reste = 4;
+    const bouton = $("voile-boutons").firstChild;
+    const tic = () => {
+      if (!etat.active || etat.active.url !== c.url) return;
+      if (reste === 0) { etat.sautsAuto++; lire(suivante); return; }
+      bouton.textContent = `Chaîne suivante (${reste})`;
+      reste--;
+      etat.minuteurs.push(setTimeout(tic, 1000));
+    };
+    tic();
+  }
 }
 
-// ---------- Événements ----------
-rechercheEl.addEventListener("input", afficherChaines);
-paysEl.addEventListener("change", () => chargerPays(paysEl.value));
-reverifierEl.addEventListener("click", () => chargerPays(paysEl.value, true));
+function chaineVoisine(c, sens) {
+  const liste = etat.sequence.length ? etat.sequence : etat.chaines;
+  if (!liste.length) return null;
+  const i = liste.findIndex(x => x.url === c.url);
+  if (i === -1) return liste[0];
+  for (let pas = 1; pas <= liste.length; pas++) {
+    const candidate = liste[(i + sens * pas + liste.length * pas) % liste.length];
+    if (!pannes[candidate.url]) return candidate;
+  }
+  return null;
+}
 
-chargerPays(paysEl.value);
+function changerChaine(sens) {
+  if (!etat.active) return;
+  const voisine = chaineVoisine(etat.active, sens);
+  if (voisine) lire(voisine);
+}
+
+function fermerLecteur() {
+  detruireFlux();
+  video.pause();
+  video.removeAttribute("src");
+  video.load();
+  cacherVoile();
+  etat.active = null;
+  document.title = "Télé en ligne · La TV en direct, gratuite";
+  if (document.pictureInPictureElement) document.exitPictureInPicture().catch(() => {});
+  majAccroche();
+  majCartesActives();
+  majBarre();
+}
+
+function majCartesActives() {
+  document.querySelectorAll(".carte[data-url]").forEach(carte => {
+    const active = etat.active && carte.dataset.url === etat.active.url;
+    carte.classList.toggle("actif", Boolean(active));
+    const pastille = carte.querySelector(".carte-direct");
+    if (pastille) {
+      pastille.classList.toggle("lecture", Boolean(active));
+      pastille.textContent = active ? "▶ EN COURS" : "DIRECT";
+    }
+  });
+}
+
+function majBoutonFavori() {
+  if (!etat.active) return;
+  const actif = estFavori(etat.active.url);
+  const b = $("btn-favori");
+  b.classList.toggle("actif", actif);
+  b.innerHTML = `<svg><use href="#i-${actif ? "coeur-plein" : "coeur"}"/></svg>`;
+  b.setAttribute("aria-label", actif ? "Retirer de Ma liste" : "Ajouter à Ma liste");
+}
+
+// Infos sur l'écran verrouillé / la notification du téléphone
+function majSessionMedia(c) {
+  if (!("mediaSession" in navigator)) return;
+  try {
+    navigator.mediaSession.metadata = new MediaMetadata({
+      title: c.titre,
+      artist: "En direct · Télé en ligne",
+      artwork: c.logo ? [{ src: c.logo, sizes: "512x512" }] : [],
+    });
+    navigator.mediaSession.setActionHandler("previoustrack", () => changerChaine(-1));
+    navigator.mediaSession.setActionHandler("nexttrack", () => changerChaine(1));
+  } catch { /* navigateur trop ancien : tant pis */ }
+}
+
+async function pleinEcran() {
+  const ecran = $("ecran");
+  try {
+    if (document.fullscreenElement) { await document.exitFullscreen(); return; }
+    if (ecran.requestFullscreen) {
+      await ecran.requestFullscreen();
+      // Sur téléphone, on passe à l'horizontale
+      if (screen.orientation && screen.orientation.lock) screen.orientation.lock("landscape").catch(() => {});
+    } else if (video.webkitEnterFullscreen) {
+      video.webkitEnterFullscreen();  // iPhone
+    }
+  } catch { /* refusé par le navigateur */ }
+}
+
+async function partager() {
+  const c = etat.active;
+  const adresse = `${location.origin}/?pays=${encodeURIComponent(etat.code)}`;
+  const texte = c ? `Je regarde ${c.titre} en direct sur Télé en ligne 📺` : "La télé en direct, gratuite 📺";
+  if (navigator.share) {
+    navigator.share({ title: "Télé en ligne", text: texte, url: adresse }).catch(() => {});
+    return;
+  }
+  try {
+    await navigator.clipboard.writeText(`${texte} ${adresse}`);
+    toast("🔗 Lien copié");
+  } catch {
+    toast(adresse);
+  }
+}
+
+// ---------- 6. Panneau des pays ----------
+function majBoutonPays() {
+  $("pays-drapeau").textContent = drapeau(etat.code);
+  $("pays-nom").textContent = NOMS.get(etat.code) || "";
+}
+
+function remplirFeuille(filtre = "") {
+  const q = normaliser(filtre.trim());
+  const boite = $("feuille-contenu");
+  boite.innerHTML = "";
+  const section = (titre, liste, sousTitre, large = false) => {
+    const choix = liste.filter(([, nom]) => !q || normaliser(nom).includes(q));
+    if (!choix.length) return;
+    const h = document.createElement("h4");
+    h.textContent = titre;
+    const grille = document.createElement("div");
+    grille.className = "options";
+    choix.forEach(([code, nom]) => {
+      const b = document.createElement("button");
+      b.className = "option" + (code === etat.code ? " actif" : "") + (large ? " large" : "");
+      b.innerHTML = `<span class="drapeau">${drapeau(code)}</span>
+        <span class="option-texte">${echapper(nom)}${sousTitre ? `<small>${sousTitre}</small>` : ""}</span>`;
+      b.onclick = () => {
+        fermerFeuille();
+        if (code !== etat.code) {
+          if (etat.vue !== "maliste") etat.vue = "accueil";
+          fermerRecherche(false);
+          chargerPays(code);
+        }
+      };
+      grille.appendChild(b);
+    });
+    boite.append(h, grille);
+  };
+  section("Pays", CATALOGUE.pays, "");
+  section("Thèmes du monde entier", CATALOGUE.themes, "");
+  section("Langues · beaucoup de chaînes", CATALOGUE.langues, "Plus long à préparer la 1ʳᵉ fois", true);
+  if (!boite.children.length) {
+    boite.innerHTML = `<p class="discret" style="padding:20px 0;text-align:center">Aucun résultat pour « ${echapper(filtre)} »</p>`;
+  }
+}
+
+function ouvrirFeuille() {
+  remplirFeuille();
+  $("feuille-champ").value = "";
+  $("feuille").hidden = false;
+  corps.classList.add("bloque");
+  // Sur ordinateur, on place directement le curseur dans la recherche
+  if (matchMedia("(min-width: 900px)").matches) $("feuille-champ").focus();
+  const actif = $("feuille-contenu").querySelector(".option.actif");
+  if (actif) actif.scrollIntoView({ block: "center" });
+}
+
+function fermerFeuille() {
+  $("feuille").hidden = true;
+  corps.classList.remove("bloque");
+  majNavigation();
+}
+
+$("feuille").addEventListener("click", e => { if (e.target.closest("[data-fermer]")) fermerFeuille(); });
+$("feuille-champ").addEventListener("input", e => remplirFeuille(e.target.value));
+
+// ---------- Recherche ----------
+function ouvrirRecherche() {
+  $("recherche").hidden = false;
+  corps.classList.add("en-recherche");
+  etat.vue = "recherche";
+  $("recherche-champ").focus();
+  rendre();
+  window.scrollTo({ top: 0 });
+}
+
+function fermerRecherche(redessiner = true) {
+  if ($("recherche").hidden) return;
+  $("recherche").hidden = true;
+  corps.classList.remove("en-recherche");
+  $("recherche-champ").value = "";
+  etat.recherche = "";
+  if (etat.vue === "recherche") etat.vue = "accueil";
+  if (redessiner) rendre();
+}
+
+let minuteurRecherche = null;
+$("recherche-champ").addEventListener("input", e => {
+  clearTimeout(minuteurRecherche);
+  minuteurRecherche = setTimeout(() => {
+    etat.recherche = e.target.value;
+    etat.vue = "recherche";
+    rendre();
+  }, 150);
+});
+$("recherche-fermer").addEventListener("click", () => fermerRecherche());
+
+// ---------- Navigation ----------
+/** Fait défiler la page jusqu'au début de la liste (sous la bannière et les catégories). */
+function defilerVersContenu() {
+  const cible = $("vue-grille").hidden ? $("rangees") : $("vue-grille");
+  const filtres = $("filtres");
+  const decalage = $("barre").offsetHeight + (filtres.children.length ? filtres.offsetHeight : 0);
+  const haut = cible.getBoundingClientRect().top + window.scrollY - decalage - 8;
+  window.scrollTo({ top: Math.max(0, haut), behavior: "smooth" });
+}
+
+function allerA(vue) {
+  if (vue === "pays") { ouvrirFeuille(); return; }
+  if (vue === "recherche") { ouvrirRecherche(); return; }
+  fermerRecherche(false);
+  etat.vue = vue;
+  etat.categorie = null;
+  rendre();
+  if (vue === "accueil") window.scrollTo({ top: 0, behavior: "smooth" });
+  else defilerVersContenu();
+}
+
+function ouvrirCategorie(nom) {
+  fermerRecherche(false);
+  etat.vue = "categorie";
+  etat.categorie = nom;
+  rendre();
+  defilerVersContenu();
+}
+
+function majNavigation() {
+  const ouverte = !$("feuille").hidden ? "pays" : etat.vue === "categorie" ? "accueil" : etat.vue;
+  document.querySelectorAll("[data-vue]").forEach(b => b.classList.toggle("actif", b.dataset.vue === ouverte));
+}
+
+document.querySelectorAll("[data-vue]").forEach(b => b.addEventListener("click", () => allerA(b.dataset.vue)));
+$("grille-retour").addEventListener("click", () => allerA("accueil"));
+$("btn-pays").addEventListener("click", ouvrirFeuille);
+$("accroche-pays").addEventListener("click", ouvrirFeuille);
+$("btn-recherche").addEventListener("click", () => ($("recherche").hidden ? ouvrirRecherche() : fermerRecherche()));
+$("btn-reverifier").addEventListener("click", () => {
+  toast("On reteste toutes les chaînes…");
+  chargerPays(etat.code, true);
+});
+
+// Boutons du lecteur
+$("btn-precedent").addEventListener("click", () => changerChaine(-1));
+$("btn-suivant").addEventListener("click", () => changerChaine(1));
+$("btn-favori").addEventListener("click", () => etat.active && basculerFavori(etat.active));
+$("btn-plein-ecran").addEventListener("click", pleinEcran);
+$("btn-partage").addEventListener("click", partager);
+$("btn-fermer-lecteur").addEventListener("click", fermerLecteur);
+if (document.pictureInPictureEnabled) {
+  $("btn-pip").hidden = false;
+  $("btn-pip").addEventListener("click", () => {
+    (document.pictureInPictureElement ? document.exitPictureInPicture() : video.requestPictureInPicture())
+      .catch(() => toast("Image dans l'image indisponible pour cette chaîne"));
+  });
+}
+
+// En-tête : devient opaque quand on fait défiler la page
+function majBarre() {
+  $("barre").classList.toggle("opaque", window.scrollY > 30 || Boolean(etat.active));
+}
+window.addEventListener("scroll", majBarre, { passive: true });
+
+// Raccourcis clavier (ordinateur)
+document.addEventListener("keydown", e => {
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  const dansChamp = /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName);
+  if (e.key === "Escape") {
+    if (!$("feuille").hidden) fermerFeuille();
+    else if (!$("recherche").hidden) fermerRecherche();
+    return;
+  }
+  if (dansChamp) return;
+  const touche = e.key.toLowerCase();
+  if (e.key === "/") { e.preventDefault(); ouvrirRecherche(); }
+  else if (!etat.active) return;
+  else if (touche === "n" || e.key === "PageDown") { e.preventDefault(); changerChaine(1); }
+  else if (touche === "p" || e.key === "PageUp") { e.preventDefault(); changerChaine(-1); }
+  else if (touche === "f") pleinEcran();
+  else if (touche === "m") video.muted = !video.muted;
+  else if (touche === "l") basculerFavori(etat.active);
+});
+
+// ---------- Petits messages ----------
+function toast(texte) {
+  const t = document.createElement("div");
+  t.className = "toast";
+  t.textContent = texte;
+  $("toasts").appendChild(t);
+  setTimeout(() => {
+    t.classList.add("sortie");
+    t.addEventListener("animationend", () => t.remove());
+  }, 2600);
+}
+
+// ---------- Démarrage ----------
+(function demarrer() {
+  const demande = new URLSearchParams(location.search).get("pays");
+  const memorise = stock.lire("pays", null);
+  const code = [demande, memorise, "fr"].find(c => c && NOMS.has(c));
+  majBarre();
+  chargerPays(code);
+})();

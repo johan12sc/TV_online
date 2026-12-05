@@ -122,8 +122,16 @@ FICHIER_MASQUEES = DOSSIER_CACHE / "masquees.json"
 
 DUREE_VERIFICATION = 6 * 3600      # on revérifie les chaînes toutes les 6 heures
 DUREE_MASQUAGE = 3 * 24 * 3600     # une chaîne signalée reste masquée 3 jours
-NB_TESTS_EN_PARALLELE = 50         # nombre de chaînes testées en même temps
-DELAI = (5, 8)                     # secondes : (connexion, réponse)
+NB_TESTS_EN_PARALLELE = 64         # nombre de chaînes testées en même temps
+DELAI = (4, 7)                     # secondes : (connexion, réponse)
+SEUIL_SIGNALEMENTS = 3             # signalements avant de masquer une chaîne que le serveur lit bien
+# Listes testées dès le démarrage du serveur, pour que la page d'accueil soit prête tout de suite
+PRECHAUFFAGE = ["fr"]
+
+# Numéro de version des fichiers CSS/JS : force les navigateurs à prendre la nouvelle version
+VERSION_FICHIERS = str(int(max(
+    f.stat().st_mtime for f in (Path(__file__).parent / "static").glob("*.*")
+)))
 
 # On se présente comme un navigateur, depuis notre page web
 # Adresse de notre site : Render la fournit automatiquement, sinon on est en local
@@ -138,9 +146,14 @@ ENTETES = {
 # de notre serveur pour télécharger n'importe quoi sur Internet
 CLE_RELAIS = os.environ.get("CLE_RELAIS", secrets.token_hex(16)).encode()
 
-# Avancement des vérifications en cours : {code: {"fait": 12, "total": 208}}
+# Avancement des vérifications en cours :
+#   {code: {"fait": 12, "total": 208, "chaines": [chaînes déjà validées]}}
 EN_COURS = {}
 VERROU = threading.Lock()
+
+# Signalements reçus depuis le démarrage : {url: nombre}
+SIGNALEMENTS = {}
+EN_CONTROLE = set()  # chaînes en train d'être retestées après un signalement
 
 
 # ---------- 1. Parser la playlist ----------
@@ -185,7 +198,9 @@ def parser_m3u(texte):
         elif ligne and not ligne.startswith("#") and infos:
             # Première ligne non commentée après #EXTINF = le lien du flux
             infos["url"] = ligne
-            chaines.append(infos)
+            # On écarte les chaînes pour adultes
+            if "xxx" not in infos["categorie"].lower():
+                chaines.append(infos)
             infos = None
 
     return chaines
@@ -328,6 +343,53 @@ def lire_masquees():
     return {url: date for url, date in masquees.items() if date > limite}
 
 
+def masquer(url):
+    with VERROU:
+        masquees = lire_masquees()
+        masquees[url] = time.time()
+        FICHIER_MASQUEES.write_text(json.dumps(masquees), encoding="utf-8")
+
+
+def trouver_chaine(url):
+    """Cherche une chaîne connue (déjà testée) à partir de son adresse."""
+    with VERROU:
+        for avancement in EN_COURS.values():
+            for c in avancement.get("chaines", []):
+                if c["url"] == url:
+                    return c
+    for fichier in DOSSIER_CACHE.glob("*.v2.json"):
+        try:
+            donnees = json.loads(fichier.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        for c in donnees.get("chaines", []):
+            if c["url"] == url:
+                return c
+    return None
+
+
+def recontroler(chaine):
+    """Un visiteur n'a pas pu lire la chaîne : le serveur la reteste lui-même.
+
+    - le serveur ne la lit pas non plus -> elle est morte : masquée pour tout le monde ;
+    - le serveur la lit -> le problème vient peut-être du visiteur (réseau, pays…) :
+      on ne la masque qu'après plusieurs signalements.
+    """
+    url = chaine["url"]
+    try:
+        if flux_fonctionne(chaine) is None:
+            masquer(url)
+            return
+        with VERROU:
+            SIGNALEMENTS[url] = SIGNALEMENTS.get(url, 0) + 1
+            trop = SIGNALEMENTS[url] >= SEUIL_SIGNALEMENTS
+        if trop:
+            masquer(url)
+    finally:
+        with VERROU:
+            EN_CONTROLE.discard(url)
+
+
 # ---------- 4. Vérifier toutes les chaînes d'un pays ----------
 def fichier_resultat(code):
     # « v2 » : les anciens résultats (sans relais) sont ignorés et retestés
@@ -347,12 +409,16 @@ def verifier_pays(code):
         chaines = parser_m3u(telecharger_playlist(code))
         # Une même adresse peut apparaître deux fois : on garde la première
         chaines = list({c["url"]: c for c in chaines}.values())
-        EN_COURS[code]["total"] = len(chaines)
+        with VERROU:
+            EN_COURS[code]["total"] = len(chaines)
 
         def tester(chaine):
             mode = flux_fonctionne(chaine)
             with VERROU:
                 EN_COURS[code]["fait"] += 1
+                if mode:
+                    # Visible tout de suite dans la page, sans attendre la fin des tests
+                    EN_COURS[code]["chaines"].append({**chaine, "mode": mode})
             return mode
 
         with ThreadPoolExecutor(NB_TESTS_EN_PARALLELE) as groupe:
@@ -378,51 +444,116 @@ def verifier_pays(code):
 
 
 # ---------- 5. Les routes web ----------
+def nouvel_avancement():
+    return {"fait": 0, "total": 0, "chaines": []}
+
+
+def lancer_verification(code):
+    """Lance la vérification en arrière-plan (à appeler avec VERROU pris)."""
+    EN_COURS[code] = nouvel_avancement()
+    threading.Thread(target=verifier_pays, args=(code,), daemon=True).start()
+    return EN_COURS[code]
+
+
+def prechauffer():
+    """Au démarrage : teste les listes principales avant même la première visite."""
+    for code in PRECHAUFFAGE:
+        resultat = lire_resultat(code)
+        if resultat and time.time() - resultat["date"] < DUREE_VERIFICATION:
+            continue
+        with VERROU:
+            if code in EN_COURS:
+                continue
+            EN_COURS[code] = nouvel_avancement()
+        verifier_pays(code)  # l'une après l'autre, pour ne pas surcharger le serveur
+
+
+def preparer(chaines, masquees):
+    """Retire les chaînes masquées et ajoute le « lien » que le lecteur doit ouvrir."""
+    prets = []
+    for c in chaines:
+        if c["url"] in masquees:
+            continue
+        c = dict(c)
+        # « lien » = l'adresse directe, ou celle de notre relais
+        if c.get("mode") == "direct":
+            c["lien"] = c["url"]
+        else:
+            c["lien"] = lien_relais(c["url"], c.get("ua", ""), c.get("referer", ""))
+        prets.append(c)
+    return prets
+
+
 @app.route("/")
 def accueil():
-    return render_template("index.html", pays=PAYS, themes=THEMES, langues=LANGUES)
+    # Listes de paires (et non dictionnaires) : Flask trierait les clés et l'ordre du menu serait perdu
+    catalogue = {"pays": list(PAYS.items()), "themes": list(THEMES.items()),
+                 "langues": list(LANGUES.items())}
+    return render_template("index.html", catalogue=catalogue, version=VERSION_FICHIERS)
+
+
+@app.route("/manifest.json")
+def manifeste():
+    """Permet d'installer le site comme une application sur le téléphone."""
+    return jsonify({
+        "name": "Télé en ligne",
+        "short_name": "Télé",
+        "description": "La télévision en direct, gratuite, sur ton téléphone.",
+        "start_url": "/",
+        "display": "standalone",
+        "orientation": "any",
+        "background_color": "#0b0b0f",
+        "theme_color": "#0b0b0f",
+        "lang": "fr",
+        "icons": [{"src": "/static/icone.svg", "sizes": "any", "type": "image/svg+xml",
+                   "purpose": "any maskable"}],
+    })
 
 
 @app.route("/api/chaines")
 def api_chaines():
+    """Liste des chaînes d'un pays / thème / langue.
+
+    Pendant les tests, renvoie déjà les chaînes validées : `depuis` = nombre de
+    chaînes que la page a déjà reçues (on n'envoie que les nouvelles).
+    """
     code = request.args.get("pays", "fr").lower()
     if code not in PLAYLISTS:
         return jsonify({"erreur": "Choix inconnu"}), 400
     forcer = request.args.get("forcer") == "1"
+    try:
+        depuis = max(0, int(request.args.get("depuis", 0)))
+    except ValueError:
+        depuis = 0
 
     with VERROU:
         avancement = EN_COURS.get(code)
         if avancement and "erreur" in avancement:
             del EN_COURS[code]
-            return jsonify({"erreur": "Impossible de charger la playlist : " + avancement["erreur"]}), 502
+            return jsonify({"erreur": "Impossible de charger la liste : " + avancement["erreur"]}), 502
 
         resultat = lire_resultat(code)
         a_jour = resultat and time.time() - resultat["date"] < DUREE_VERIFICATION
 
         if not avancement and (forcer or not a_jour):
-            # On lance la vérification en arrière-plan
-            avancement = EN_COURS[code] = {"fait": 0, "total": 0}
-            threading.Thread(target=verifier_pays, args=(code,), daemon=True).start()
+            avancement = lancer_verification(code)
 
         if avancement and (forcer or not resultat):
-            return jsonify({"etat": "verification", **avancement})
+            nouvelles = list(avancement["chaines"][depuis:])
+            reponse = {"etat": "verification", "fait": avancement["fait"],
+                       "total": avancement["total"]}
+        else:
+            nouvelles = None
+
+    if nouvelles is not None:
+        reponse["chaines"] = preparer(nouvelles, lire_masquees())
+        reponse["recues"] = depuis + len(nouvelles)
+        return jsonify(reponse)
 
     # Liste prête (si une revérification tourne, on montre l'ancienne en attendant)
-    masquees = lire_masquees()
-    chaines = []
-    for c in resultat["chaines"]:
-        if c["url"] in masquees:
-            continue
-        c = dict(c)
-        # « lien » = l'adresse que le lecteur doit ouvrir (directe ou via notre relais)
-        if c.get("mode") == "direct":
-            c["lien"] = c["url"]
-        else:
-            c["lien"] = lien_relais(c["url"], c.get("ua", ""), c.get("referer", ""))
-        chaines.append(c)
     return jsonify({
         "etat": "pret",
-        "chaines": chaines,
+        "chaines": preparer(resultat["chaines"], lire_masquees()),
         "total": resultat["total"],
         "date": resultat["date"],
     })
@@ -480,6 +611,10 @@ def relais():
     entetes_reponse = {}
     if "Content-Range" in distant.headers:
         entetes_reponse["Content-Range"] = distant.headers["Content-Range"]
+    # Taille du morceau : aide le lecteur à suivre le téléchargement
+    # (sauf si le contenu était compressé : requests le décompresse, la taille change)
+    if "Content-Length" in distant.headers and "Content-Encoding" not in distant.headers:
+        entetes_reponse["Content-Length"] = distant.headers["Content-Length"]
     return Response(transmettre(), status=distant.status_code,
                     content_type=distant.headers.get("Content-Type", "video/mp2t"),
                     headers=entetes_reponse)
@@ -487,15 +622,24 @@ def relais():
 
 @app.route("/api/signaler", methods=["POST"])
 def api_signaler():
-    """Le navigateur prévient qu'une chaîne n'a pas pu être lue : on la masque."""
+    """Le navigateur prévient qu'une chaîne n'a pas pu être lue : le serveur la reteste."""
     url = (request.get_json(silent=True) or {}).get("url")
-    if not url:
+    if not isinstance(url, str) or not url:
         return jsonify({"erreur": "url manquante"}), 400
+    # On n'accepte que des chaînes que l'on connaît (personne ne peut remplir le fichier)
+    chaine = trouver_chaine(url)
+    if chaine is None:
+        return jsonify({"erreur": "chaîne inconnue"}), 404
     with VERROU:
-        masquees = lire_masquees()
-        masquees[url] = time.time()
-        FICHIER_MASQUEES.write_text(json.dumps(masquees), encoding="utf-8")
+        if url in EN_CONTROLE:
+            return jsonify({"ok": True})
+        EN_CONTROLE.add(url)
+    threading.Thread(target=recontroler, args=(chaine,), daemon=True).start()
     return jsonify({"ok": True})
+
+
+# Les listes principales sont préparées dès que le serveur démarre
+threading.Thread(target=prechauffer, daemon=True).start()
 
 
 if __name__ == "__main__":
