@@ -1,6 +1,6 @@
 "use strict";
 /* =========================================================
-   Télé en ligne — interface
+   TV'ON — interface
    ---------------------------------------------------------
    1. Données et petits outils
    2. Mémoire du téléphone (favoris, récents, listes en cache)
@@ -720,7 +720,7 @@ function lire(c, liste = null) {
   majAccroche();
   majCartesActives();
   majSessionMedia(c);
-  document.title = `${c.titre} · Télé en ligne`;
+  document.title = `${c.titre} · TV'ON`;
 
   demarrerFlux(c);
   if (nouvelle) window.scrollTo({ top: 0, behavior: "smooth" });
@@ -915,7 +915,7 @@ function fermerLecteur() {
   video.load();
   cacherVoile();
   etat.active = null;
-  document.title = "Télé en ligne · La TV en direct, gratuite";
+  document.title = "TV'ON · La TV en direct, gratuite";
   if (document.pictureInPictureElement) document.exitPictureInPicture().catch(() => {});
   majAccroche();
   majCartesActives();
@@ -949,7 +949,7 @@ function majSessionMedia(c) {
   try {
     navigator.mediaSession.metadata = new MediaMetadata({
       title: c.titre,
-      artist: "En direct · Télé en ligne",
+      artist: "En direct · TV'ON",
       artwork: c.logo ? [{ src: c.logo, sizes: "512x512" }] : [],
     });
     navigator.mediaSession.setActionHandler("previoustrack", () => changerChaine(-1));
@@ -974,9 +974,9 @@ async function pleinEcran() {
 async function partager() {
   const c = etat.active;
   const adresse = `${location.origin}/?pays=${encodeURIComponent(etat.code)}`;
-  const texte = c ? `Je regarde ${c.titre} en direct sur Télé en ligne 📺` : "La télé en direct, gratuite 📺";
+  const texte = c ? `Je regarde ${c.titre} en direct sur TV'ON 📺` : "La télé en direct, gratuite 📺";
   if (navigator.share) {
-    navigator.share({ title: "Télé en ligne", text: texte, url: adresse }).catch(() => {});
+    navigator.share({ title: "TV'ON", text: texte, url: adresse }).catch(() => {});
     return;
   }
   try {

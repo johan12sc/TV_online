@@ -6,7 +6,7 @@
     </linearGradient>
   </defs>
   <rect width="512" height="512" rx="112" fill="#0b0b0f"/>
-  <rect x="96" y="140" width="320" height="220" rx="44" fill="url(#g)"/>
-  <path d="M226 204 L306 250 L226 296 Z" fill="#fff"/>
-  <rect x="196" y="384" width="120" height="18" rx="9" fill="#ff5a3c" opacity=".7"/>
+  <text x="256" y="236" text-anchor="middle" font-family="Arial Black, Arial, sans-serif" font-weight="900" font-size="190" letter-spacing="-8" fill="#fff">TV</text>
+  <text x="256" y="408" text-anchor="middle" font-family="Arial Black, Arial, sans-serif" font-weight="900" font-size="190" letter-spacing="-8" fill="url(#g)">'ON</text>
+  <circle cx="420" cy="104" r="22" fill="#ff3d5a"/>
 </svg>

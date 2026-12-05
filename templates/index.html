@@ -3,12 +3,12 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <title>Télé en ligne · La TV en direct, gratuite</title>
+  <title>TV'ON · La TV en direct, gratuite</title>
   <meta name="description" content="Regarde des centaines de chaînes de télévision en direct, gratuitement, sur ton téléphone ou ton ordinateur.">
   <meta name="theme-color" content="#0b0b0f">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-  <meta name="apple-mobile-web-app-title" content="Télé">
+  <meta name="apple-mobile-web-app-title" content="TV'ON">
   <link rel="manifest" href="/manifest.json">
   <link rel="icon" href="{{ url_for('static', filename='icone.svg') }}" type="image/svg+xml">
   <link rel="apple-touch-icon" href="{{ url_for('static', filename='icone.svg') }}">
@@ -38,9 +38,8 @@
 
   <!-- ========== En-tête ========== -->
   <header class="barre" id="barre">
-    <a class="marque" href="/" aria-label="Télé en ligne, accueil">
-      <img src="{{ url_for('static', filename='icone.svg') }}" alt="" width="34" height="34">
-      <span>Télé<b>en ligne</b></span>
+    <a class="marque" href="/" aria-label="TV'ON, accueil">
+      <span class="logo">TV<b>'ON</b><i class="logo-point" aria-hidden="true"></i></span>
     </a>
 
     <nav class="nav-haut" aria-label="Navigation">

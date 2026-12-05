@@ -1,4 +1,4 @@
-# Télé en ligne
+# TV'ON
 
 Interface de télévision en direct (IPTV) à partir des playlists publiques de
 [iptv-org/iptv](https://github.com/iptv-org/iptv), faite en Python avec Flask.

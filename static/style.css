@@ -1,5 +1,5 @@
 /* =========================================================
-   Télé en ligne — style « plateforme de streaming »
+   TV'ON — style « plateforme de streaming »
    Pensé d'abord pour le mobile, puis élargi pour l'ordinateur.
    ========================================================= */
 
@@ -105,15 +105,26 @@ h1, h2, h3, h4, p { margin: 0; }
   box-shadow: 0 1px 0 var(--bord);
 }
 
-.marque {
-  display: flex; align-items: center; gap: 9px;
-  color: var(--texte); text-decoration: none;
-  font-weight: 800; font-size: 1.15rem; letter-spacing: -.02em;
+.marque { display: flex; align-items: center; color: var(--texte); text-decoration: none; }
+
+/* Logo TV'ON : « TV » en blanc, « 'ON » en dégradé, petit point « en direct » */
+.logo {
+  position: relative;
+  font-family: "Arial Black", "Segoe UI Black", system-ui, sans-serif;
+  font-weight: 900; font-size: 1.55rem; line-height: 1;
+  letter-spacing: -.04em;
+  color: #fff;
+  padding-right: 12px;
 }
-.marque img { border-radius: 9px; }
-.marque b {
-  margin-left: 4px; font-weight: 800;
+.logo b {
+  font-weight: 900;
   background: var(--degrade); -webkit-background-clip: text; background-clip: text; color: transparent;
+}
+.logo-point {
+  position: absolute; right: 0; top: 1px;
+  width: 8px; height: 8px; border-radius: 50%;
+  background: var(--accent);
+  animation: pulsation 1.6s infinite;
 }
 
 .nav-haut { display: none; gap: 4px; margin-left: 18px; }

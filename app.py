@@ -1,5 +1,5 @@
 """
-Télé en ligne - mini serveur IPTV
+TV'ON - mini serveur IPTV
 ---------------------------------
 1. Télécharge une playlist M3U depuis le dépôt GitHub iptv-org/iptv
 2. Analyse (parse) le fichier pour en extraire les chaînes
@@ -496,8 +496,8 @@ def accueil():
 def manifeste():
     """Permet d'installer le site comme une application sur le téléphone."""
     return jsonify({
-        "name": "Télé en ligne",
-        "short_name": "Télé",
+        "name": "TV'ON",
+        "short_name": "TV'ON",
         "description": "La télévision en direct, gratuite, sur ton téléphone.",
         "start_url": "/",
         "display": "standalone",
