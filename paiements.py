@@ -29,9 +29,9 @@ import base
 # ---------- Offres (prix en FCFA) ----------
 # « jour » sert à afficher le prix ramené à la journée : c'est lui que l'on met en avant.
 OFFRES = {
-    "jour":    {"nom": "Pass 24 h",  "prix": 100,  "duree": 1 * 86400,  "jours": 1},
-    "semaine": {"nom": "Semaine",    "prix": 300,  "duree": 7 * 86400,  "jours": 7},
-    "mois":    {"nom": "Mois",       "prix": 1000, "duree": 30 * 86400, "jours": 30},
+    "jour":    {"nom": "Pass 24 h",  "prix": 500,  "duree": 1 * 86400,  "jours": 1},
+    "semaine": {"nom": "Semaine",    "prix": 1500, "duree": 7 * 86400,  "jours": 7},
+    "mois":    {"nom": "Mois",       "prix": 5000, "duree": 30 * 86400, "jours": 30},
 }
 OFFRE_CONSEILLEE = "mois"
 
