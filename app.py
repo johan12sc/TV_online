@@ -20,6 +20,7 @@ Lancer en local :  python app.py   puis ouvrir http://localhost:5000
 En ligne (Render) : gunicorn app:app --workers 1 --threads 16 --timeout 120
 """
 
+import gzip
 import hashlib
 import hmac
 import json
@@ -30,16 +31,20 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from itertools import chain
 from urllib.parse import urlencode, urljoin
 
 import requests
 from flask import Flask, Response, abort, jsonify, render_template, request
+from requests.adapters import HTTPAdapter
 from werkzeug.middleware.proxy_fix import ProxyFix
+
+from cache_partage import CachePartage
 
 app = Flask(__name__)
 # Sur Render, le site est derrière un relais : on récupère la vraie adresse (https)
 app.wsgi_app = ProxyFix(app.wsgi_app, x_proto=1, x_host=1)
+# Les fichiers CSS/JS/icônes restent une journée dans le navigateur des visiteurs
+app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 24 * 3600
 
 # Adresse des playlists publiées par iptv-org (une par pays)
 URL_PAYS = "https://iptv-org.github.io/iptv/countries/{code}.m3u"
@@ -141,6 +146,20 @@ ENTETES = {
                   "(KHTML, like Gecko) Chrome/130.0 Safari/537.36",
     "Origin": ORIGINE,
 }
+
+# ---------- Réglages pour supporter beaucoup de visiteurs ----------
+# Mémoire réservée aux morceaux de vidéo partagés entre visiteurs (modifiable sans toucher au code)
+CACHE_RELAIS_MO = int(os.environ.get("CACHE_RELAIS_MO", 200))
+DUREE_CACHE_SEGMENT = 120   # s : un morceau de vidéo ne change jamais, on le garde 2 minutes
+DUREE_CACHE_PLAYLIST = 2    # s : une playlist en direct change toutes les quelques secondes
+MAX_MORCEAU = 16 * 1024 * 1024  # au-delà de 16 Mo, un fichier est transmis sans être gardé
+
+CACHE_RELAIS = CachePartage(CACHE_RELAIS_MO * 1024 * 1024, MAX_MORCEAU)
+
+# Connexions réutilisées vers les serveurs des chaînes (plus rapide qu'une nouvelle à chaque morceau)
+SESSION_RELAIS = requests.Session()
+SESSION_RELAIS.mount("http://", HTTPAdapter(pool_connections=50, pool_maxsize=200, max_retries=0))
+SESSION_RELAIS.mount("https://", HTTPAdapter(pool_connections=50, pool_maxsize=200, max_retries=0))
 
 # Clé secrète qui signe les liens du relais : sans elle, personne ne peut se servir
 # de notre serveur pour télécharger n'importe quoi sur Internet
@@ -332,12 +351,39 @@ def reecrire_playlist(texte, base, ua, referer):
     return "\n".join(lignes) + "\n"
 
 
+# ---------- Lecture des fichiers du cache, gardée en mémoire ----------
+_MEMO_FICHIERS = {}
+
+
+def lire_json(chemin):
+    """Lit un fichier JSON, mais ne le relit sur le disque que s'il a changé."""
+    try:
+        modif = chemin.stat().st_mtime_ns
+    except OSError:
+        return None
+    memo = _MEMO_FICHIERS.get(chemin)
+    if memo and memo[0] == modif:
+        return memo[1]
+    try:
+        donnees = json.loads(chemin.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    _MEMO_FICHIERS[chemin] = (modif, donnees)
+    return donnees
+
+
+def version_fichier(chemin):
+    try:
+        return chemin.stat().st_mtime_ns
+    except OSError:
+        return 0
+
+
 # ---------- 3. Chaînes masquées (signalées par le navigateur) ----------
 def lire_masquees():
     """Renvoie {url: date} en oubliant les signalements trop anciens."""
-    try:
-        masquees = json.loads(FICHIER_MASQUEES.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    masquees = lire_json(FICHIER_MASQUEES)
+    if not isinstance(masquees, dict):
         return {}
     limite = time.time() - DUREE_MASQUAGE
     return {url: date for url, date in masquees.items() if date > limite}
@@ -358,10 +404,7 @@ def trouver_chaine(url):
                 if c["url"] == url:
                     return c
     for fichier in DOSSIER_CACHE.glob("*.v2.json"):
-        try:
-            donnees = json.loads(fichier.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
+        donnees = lire_json(fichier) or {}
         for c in donnees.get("chaines", []):
             if c["url"] == url:
                 return c
@@ -397,10 +440,7 @@ def fichier_resultat(code):
 
 
 def lire_resultat(code):
-    try:
-        return json.loads(fichier_resultat(code).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
+    return lire_json(fichier_resultat(code))
 
 
 def verifier_pays(code):
@@ -550,59 +590,104 @@ def api_chaines():
         reponse["recues"] = depuis + len(nouvelles)
         return jsonify(reponse)
 
-    # Liste prête (si une revérification tourne, on montre l'ancienne en attendant)
-    return jsonify({
-        "etat": "pret",
-        "chaines": preparer(resultat["chaines"], lire_masquees()),
-        "total": resultat["total"],
-        "date": resultat["date"],
-    })
+    # Liste prête (si une revérification tourne, on montre l'ancienne en attendant).
+    # Elle est préparée et compressée UNE fois, puis resservie à tous les visiteurs
+    # tant que ni la liste ni les chaînes masquées n'ont changé.
+    version = (resultat["date"], version_fichier(FICHIER_MASQUEES))
+    memo = LISTES_PRETES.get(code)
+    if not memo or memo[0] != version:
+        corps = json.dumps({
+            "etat": "pret",
+            "chaines": preparer(resultat["chaines"], lire_masquees()),
+            "total": resultat["total"],
+            "date": resultat["date"],
+        }, ensure_ascii=False).encode("utf-8")
+        memo = LISTES_PRETES[code] = (version, corps, gzip.compress(corps, 6))
+    return reponse_compressee(memo[1], memo[2], "application/json")
 
 
-@app.route("/relais")
-def relais():
-    """Va chercher un fichier du flux (playlist ou morceau de vidéo) et le renvoie au navigateur."""
-    url = request.args.get("u", "")
-    ua = request.args.get("ua", "")
-    referer = request.args.get("r", "")
-    if not url.startswith(("http://", "https://")):
-        abort(400)
-    if not hmac.compare_digest(request.args.get("s", ""), signer(url, ua, referer)):
-        abort(403)  # lien non signé par nous : refusé
+# {code: (version, json, json compressé)}
+LISTES_PRETES = {}
 
+
+def accepte_gzip():
+    return "gzip" in request.headers.get("Accept-Encoding", "")
+
+
+def reponse_compressee(corps, corps_gzip, type_mime):
+    if accepte_gzip():
+        reponse = Response(corps_gzip, mimetype=type_mime)
+        reponse.headers["Content-Encoding"] = "gzip"
+    else:
+        reponse = Response(corps, mimetype=type_mime)
+    reponse.headers["Vary"] = "Accept-Encoding"
+    reponse.headers["Cache-Control"] = "no-cache"
+    return reponse
+
+
+class ErreurDistante(Exception):
+    """Le serveur de la chaîne a répondu par une erreur (404, 500…)."""
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+class TropGros(Exception):
+    """Fichier trop gros pour être gardé en mémoire : on le transmet directement."""
+
+
+def telecharger_pour_relais(url, ua, referer):
+    """Télécharge un fichier du flux en entier (pour le cache partagé).
+
+    Renvoie ({"corps", "type"}, taille, durée de vie dans le cache).
+    """
+    entetes = entetes_pour(ua, referer)
+    entetes.pop("Origin", None)
+    distant = SESSION_RELAIS.get(url, headers=entetes, timeout=DELAI, stream=True)
+    try:
+        if distant.status_code >= 400:
+            raise ErreurDistante(distant.status_code)
+        taille_annoncee = distant.headers.get("Content-Length", "")
+        if taille_annoncee.isdigit() and int(taille_annoncee) > MAX_MORCEAU:
+            raise TropGros()
+        morceaux, taille = [], 0
+        for morceau in distant.iter_content(64 * 1024):
+            morceaux.append(morceau)
+            taille += len(morceau)
+            if taille > MAX_MORCEAU:
+                raise TropGros()
+        corps = b"".join(morceaux)
+        adresse_finale = distant.url
+        type_mime = distant.headers.get("Content-Type", "video/mp2t")
+    finally:
+        distant.close()
+
+    if corps.lstrip().startswith(b"#EXTM3U"):
+        # Playlist : on réécrit ses liens pour qu'ils passent aussi par le relais
+        texte = reecrire_playlist(corps.decode("utf-8", "ignore"), adresse_finale, ua, referer)
+        corps = texte.encode("utf-8")
+        return {"corps": corps, "type": "application/vnd.apple.mpegurl", "playlist": True}, \
+            len(corps), DUREE_CACHE_PLAYLIST
+    return {"corps": corps, "type": type_mime, "playlist": False}, len(corps), DUREE_CACHE_SEGMENT
+
+
+def relais_direct(url, ua, referer):
+    """Transmission au fil de l'eau, sans cache (demandes partielles « Range », gros fichiers)."""
     entetes = entetes_pour(ua, referer)
     entetes.pop("Origin", None)
     if "Range" in request.headers:
         entetes["Range"] = request.headers["Range"]
     try:
-        distant = requests.get(url, headers=entetes, timeout=DELAI, stream=True)
+        distant = SESSION_RELAIS.get(url, headers=entetes, timeout=DELAI, stream=True)
     except requests.RequestException:
         abort(502)
     if distant.status_code >= 400:
         distant.close()
         abort(distant.status_code if distant.status_code < 600 else 502)
 
-    morceaux = distant.iter_content(64 * 1024)
-    try:
-        premier = next(morceaux, b"")
-    except (requests.RequestException, OSError):
-        distant.close()
-        abort(502)
-
-    if premier.lstrip().startswith(b"#EXTM3U"):
-        # C'est une playlist : on la lit en entier et on réécrit ses liens
-        try:
-            texte = (premier + b"".join(morceaux)).decode("utf-8", "ignore")
-        finally:
-            distant.close()
-        return Response(reecrire_playlist(texte, distant.url, ua, referer),
-                        mimetype="application/vnd.apple.mpegurl",
-                        headers={"Cache-Control": "no-cache"})
-
-    # Sinon c'est un morceau de vidéo : on le transmet au fur et à mesure
     def transmettre():
         try:
-            yield from chain([premier], morceaux)
+            yield from distant.iter_content(64 * 1024)
         except (requests.RequestException, OSError):
             pass
         finally:
@@ -611,13 +696,47 @@ def relais():
     entetes_reponse = {}
     if "Content-Range" in distant.headers:
         entetes_reponse["Content-Range"] = distant.headers["Content-Range"]
-    # Taille du morceau : aide le lecteur à suivre le téléchargement
-    # (sauf si le contenu était compressé : requests le décompresse, la taille change)
     if "Content-Length" in distant.headers and "Content-Encoding" not in distant.headers:
         entetes_reponse["Content-Length"] = distant.headers["Content-Length"]
     return Response(transmettre(), status=distant.status_code,
                     content_type=distant.headers.get("Content-Type", "video/mp2t"),
                     headers=entetes_reponse)
+
+
+@app.route("/relais")
+def relais():
+    """Va chercher un fichier du flux (playlist ou morceau de vidéo) et le renvoie au navigateur.
+
+    Grâce au cache partagé, un même fichier n'est téléchargé qu'une fois, quel que
+    soit le nombre de visiteurs qui regardent la chaîne en même temps.
+    """
+    url = request.args.get("u", "")
+    ua = request.args.get("ua", "")
+    referer = request.args.get("r", "")
+    if not url.startswith(("http://", "https://")):
+        abort(400)
+    if not hmac.compare_digest(request.args.get("s", ""), signer(url, ua, referer)):
+        abort(403)  # lien non signé par nous : refusé
+
+    if "Range" in request.headers:
+        return relais_direct(url, ua, referer)
+
+    try:
+        fichier = CACHE_RELAIS.obtenir((url, ua, referer),
+                                       lambda: telecharger_pour_relais(url, ua, referer))
+    except TropGros:
+        return relais_direct(url, ua, referer)
+    except ErreurDistante as erreur:
+        abort(erreur.code if erreur.code < 600 else 502)
+    except (requests.RequestException, OSError, TimeoutError):
+        abort(502)
+
+    if fichier["playlist"]:
+        return Response(fichier["corps"], mimetype=fichier["type"],
+                        headers={"Cache-Control": "no-cache"})
+    # Un morceau de vidéo ne change jamais : le navigateur (ou un CDN) peut le garder
+    return Response(fichier["corps"], content_type=fichier["type"],
+                    headers={"Cache-Control": "public, max-age=300"})
 
 
 @app.route("/api/signaler", methods=["POST"])
@@ -636,6 +755,50 @@ def api_signaler():
         EN_CONTROLE.add(url)
     threading.Thread(target=recontroler, args=(chaine,), daemon=True).start()
     return jsonify({"ok": True})
+
+
+# ---------- Compression des pages, CSS et JS ----------
+TYPES_COMPRESSIBLES = ("text/html", "text/css", "text/javascript", "application/javascript",
+                       "application/json", "image/svg+xml")
+_MEMO_COMPRESSION = {}  # fichiers statiques déjà compressés : {(chemin, etag): données}
+
+
+@app.after_request
+def compresser(reponse):
+    if (reponse.status_code != 200 or not accepte_gzip()
+            or "Content-Encoding" in reponse.headers
+            or reponse.mimetype not in TYPES_COMPRESSIBLES):
+        return reponse
+    statique = reponse.direct_passthrough  # fichier du dossier static/
+    cle = (request.path, reponse.headers.get("ETag")) if statique else None
+    if cle and cle in _MEMO_COMPRESSION:
+        donnees = _MEMO_COMPRESSION[cle]
+    else:
+        reponse.direct_passthrough = False
+        brut = reponse.get_data()
+        if len(brut) < 1024:
+            return reponse
+        donnees = gzip.compress(brut, 6)
+        if cle:
+            _MEMO_COMPRESSION[cle] = donnees
+    reponse.direct_passthrough = False
+    reponse.set_data(donnees)
+    reponse.headers["Content-Encoding"] = "gzip"
+    reponse.headers["Vary"] = "Accept-Encoding"
+    return reponse
+
+
+@app.route("/sante")
+def sante():
+    """Pour l'hébergeur : répond « ok » tant que le serveur tourne."""
+    return "ok"
+
+
+@app.route("/api/stats")
+def stats():
+    """Efficacité du cache partagé (combien de téléchargements ont été évités)."""
+    return jsonify({"cache_relais": CACHE_RELAIS.etat(),
+                    "verifications_en_cours": list(EN_COURS)})
 
 
 # Les listes principales sont préparées dès que le serveur démarre

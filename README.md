@@ -28,6 +28,15 @@ Interface de télévision en direct (IPTV) à partir des playlists publiques de
 
 Puis ouvrir http://localhost:5000
 
-## En ligne
+## En production
 
-Hébergé sur Render grâce au fichier `render.yaml`.
+    gunicorn -c gunicorn.conf.py app:app
+
+- `gunicorn.conf.py` : 1 processus, 128 fils (variable `THREADS`)
+- **Cache vidéo partagé** (`cache_partage.py`) : quand plusieurs personnes
+  regardent la même chaîne, chaque morceau de vidéo n'est téléchargé qu'une
+  fois. Taille réglable avec la variable `CACHE_RELAIS_MO` (défaut 200 Mo).
+- `/sante` : vérification pour l'hébergeur · `/api/stats` : efficacité du cache
+- Liste des chaînes, pages, CSS et JS envoyés compressés (gzip)
+
+Configuration Render fournie dans `render.yaml`.
