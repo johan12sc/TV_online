@@ -620,7 +620,8 @@ def api_chaines():
         avancement = EN_COURS.get(code)
         if avancement and "erreur" in avancement:
             del EN_COURS[code]
-            return jsonify({"erreur": "Impossible de charger la liste : " + avancement["erreur"]}), 502
+            # Le détail technique reste dans les journaux du serveur, jamais chez l'utilisateur
+            return jsonify({"erreur": "Liste momentanément indisponible"}), 502
 
         resultat = lire_resultat(code)
         a_jour = resultat and time.time() - resultat["date"] < DUREE_VERIFICATION

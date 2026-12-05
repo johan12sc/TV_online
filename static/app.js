@@ -195,6 +195,38 @@ function appliquerListe(chaines, total, date) {
   etat.date = date;
 }
 
+// Message affiché à l'utilisateur : jamais de détail technique
+const MESSAGE_INDISPONIBLE = "Le service est très demandé en ce moment. Patiente quelques secondes puis réessaie.";
+
+/** Erreur montrée telle quelle à l'utilisateur (les autres sont remplacées par un message simple). */
+class ErreurAffichable extends Error {}
+
+/** Lit une réponse JSON ; si le serveur a renvoyé autre chose, message simple. */
+async function lireReponse(reponse, defaut) {
+  let donnees = null;
+  try { donnees = await reponse.json(); } catch { /* page d'erreur au lieu des données */ }
+  if (!donnees) throw new ErreurAffichable(MESSAGE_INDISPONIBLE);
+  if (!reponse.ok) throw new ErreurAffichable(donnees.erreur || defaut);
+  return donnees;
+}
+
+function messagePour(e) {
+  return e instanceof ErreurAffichable ? e.message : "Connexion au service impossible. Vérifie ta connexion internet puis réessaie.";
+}
+
+/** Demande une page de la liste. Renvoie null si le serveur a eu un raté passager. */
+async function demanderListe(adresse) {
+  let reponse, donnees;
+  try {
+    reponse = await fetch(adresse, { cache: "no-store" });
+    donnees = await reponse.json();
+  } catch {
+    return null;  // réseau coupé, serveur qui redémarre, page d'erreur au lieu des données…
+  }
+  if (!reponse.ok || !donnees || !Array.isArray(donnees.chaines)) return null;
+  return donnees;
+}
+
 async function chargerPays(code, forcer = false) {
   const numero = ++etat.chargement;
   etat.code = code;
@@ -218,13 +250,20 @@ async function chargerPays(code, forcer = false) {
   let recues = 0;
   const partielles = [];
   let dernierRendu = 0;
+  let ratesDeSuite = 0;
   try {
     for (;;) {
       const adresse = `/api/chaines?pays=${encodeURIComponent(code)}&depuis=${recues}${forcer ? "&forcer=1" : ""}`;
-      const reponse = await fetch(adresse);
-      const donnees = await reponse.json();
+      const donnees = await demanderListe(adresse);
       if (numero !== etat.chargement) return;  // l'utilisateur a changé de pays entre-temps
-      if (!reponse.ok) throw new Error(donnees.erreur || "Le serveur ne répond pas");
+      if (!donnees) {
+        // Raté passager : on réessaie en silence (l'écran d'attente reste affiché)
+        if (++ratesDeSuite > 8) throw new Error(MESSAGE_INDISPONIBLE);
+        await attendre(Math.min(1500 * ratesDeSuite, 6000));
+        if (numero !== etat.chargement) return;
+        continue;
+      }
+      ratesDeSuite = 0;
 
       if (donnees.etat === "pret") {
         etat.enTest = false;
@@ -260,7 +299,7 @@ async function chargerPays(code, forcer = false) {
     if (numero !== etat.chargement) return;
     etat.enTest = false;
     if (partielles.length && !etat.depuisCache) appliquerListe(partielles, etat.progres.total, 0);
-    if (!etat.chaines.length) etat.erreur = erreur.message;
+    if (!etat.chaines.length) etat.erreur = MESSAGE_INDISPONIBLE;
     else toast("Mise à jour impossible pour le moment");
     rendre({ doux: true });
   }
@@ -1343,11 +1382,11 @@ function ouvrirOffre(chaine = null) {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ offre: choix.offre, methode: choix.methode }),
       });
-      const donnees = await reponse.json();
-      if (!reponse.ok || !donnees.redirection) throw new Error(donnees.erreur || "Paiement impossible");
+      const donnees = await lireReponse(reponse, "Paiement impossible");
+      if (!donnees.redirection) throw new ErreurAffichable("Le paiement n'a pas pu démarrer. Réessaie dans un instant.");
       location.href = donnees.redirection;  // page de paiement Jèko
     } catch (e) {
-      erreur.textContent = e.message;
+      erreur.textContent = messagePour(e);
       erreur.hidden = false;
       bouton.disabled = false;
       majBoutonPayer();
@@ -1380,14 +1419,13 @@ function formulaireCompte(dansOffre = false) {
 async function connecter(boite, creer) {
   const telephone = boite.querySelector("[name=telephone]").value;
   const pin = boite.querySelector("[name=pin]").value;
-  if (!telephone.trim()) throw new Error("Entre ton numéro de téléphone");
-  if (!/^\d{4}$/.test(pin)) throw new Error("Le code doit avoir 4 chiffres");
+  if (!telephone.trim()) throw new ErreurAffichable("Entre ton numéro de téléphone");
+  if (!/^\d{4}$/.test(pin)) throw new ErreurAffichable("Le code doit avoir 4 chiffres");
   const reponse = await fetch("/api/compte/connexion", {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ telephone, pin, creer }),
   });
-  const donnees = await reponse.json();
-  if (!reponse.ok) throw new Error(donnees.erreur || "Connexion impossible");
+  const donnees = await lireReponse(reponse, "Connexion impossible");
   compte.utilisateur = donnees.utilisateur;
   return donnees.utilisateur;
 }
@@ -1416,7 +1454,7 @@ function ouvrirCompte() {
         toast(utilisateur.premium ? "👑 Bon retour sur TV'ON+ !" : "✅ Connecté");
         rechargerApresCompte();
       } catch (e) {
-        erreur.textContent = e.message;
+        erreur.textContent = messagePour(e);
         erreur.hidden = false;
         bouton.disabled = false;
       }
