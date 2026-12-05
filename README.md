@@ -39,4 +39,17 @@ Puis ouvrir http://localhost:5000
 - `/sante` : vérification pour l'hébergeur · `/api/stats` : efficacité du cache
 - Liste des chaînes, pages, CSS et JS envoyés compressés (gzip)
 
-Configuration Render fournie dans `render.yaml`.
+- **Listes toujours prêtes** : au démarrage, le serveur prépare tous les pays,
+  thèmes et langues, puis reteste chacun avant ses 6 heures. Changer de pays
+  ne fait jamais attendre.
+
+### Variables d'environnement
+
+| Variable | Rôle |
+|---|---|
+| `CLE_RELAIS` | Clé secrète qui signe les liens du relais (obligatoire, fixe) |
+| `SITE_URL` | Adresse publique du site, ex. `https://tv-on.herokuapp.com` |
+| `CACHE_RELAIS_MO` | Mémoire du cache vidéo partagé (défaut 200) |
+| `THREADS` | Demandes traitées en même temps (défaut 128) |
+
+Fichiers fournis : `Procfile` + `.python-version` (Heroku), `render.yaml` (Render).

@@ -95,7 +95,6 @@ PAYS = {
     "gn": "Guinée",
     "ne": "Niger",
     "cm": "Cameroun",
-    "ga": "Gabon",
     "cg": "Congo",
     "cd": "RD Congo",
     "mg": "Madagascar",
@@ -130,17 +129,21 @@ DUREE_MASQUAGE = 3 * 24 * 3600     # une chaîne signalée reste masquée 3 jour
 NB_TESTS_EN_PARALLELE = 64         # nombre de chaînes testées en même temps
 DELAI = (4, 7)                     # secondes : (connexion, réponse)
 SEUIL_SIGNALEMENTS = 3             # signalements avant de masquer une chaîne que le serveur lit bien
-# Listes testées dès le démarrage du serveur, pour que la page d'accueil soit prête tout de suite
-PRECHAUFFAGE = ["fr"]
+# Préparation automatique : le serveur reteste chaque liste un peu AVANT qu'elle expire,
+# pour qu'un visiteur ne tombe jamais sur une liste à préparer
+MARGE_RENOUVELLEMENT = 45 * 60     # on renouvelle 45 min avant les 6 heures
+PAUSE_ENTRETIEN = 5 * 60           # le tour des listes est refait toutes les 5 minutes
 
 # Numéro de version des fichiers CSS/JS : force les navigateurs à prendre la nouvelle version
 VERSION_FICHIERS = str(int(max(
     f.stat().st_mtime for f in (Path(__file__).parent / "static").glob("*.*")
 )))
 
-# On se présente comme un navigateur, depuis notre page web
-# Adresse de notre site : Render la fournit automatiquement, sinon on est en local
-ORIGINE = os.environ.get("RENDER_EXTERNAL_URL", "http://localhost:5000")
+# On se présente comme un navigateur, depuis notre page web.
+# Adresse publique du site : variable SITE_URL (Heroku, VPS…), sinon celle fournie
+# automatiquement par Render, sinon on est en local.
+ORIGINE = (os.environ.get("SITE_URL") or os.environ.get("RENDER_EXTERNAL_URL")
+           or "http://localhost:5000").rstrip("/")
 ENTETES = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                   "(KHTML, like Gecko) Chrome/130.0 Safari/537.36",
@@ -228,16 +231,19 @@ def parser_m3u(texte):
 def telecharger_playlist(code):
     """Télécharge la playlist ; si GitHub ne répond pas, reprend la copie locale."""
     copie = DOSSIER_CACHE / f"{code}.m3u"
-    try:
-        reponse = requests.get(PLAYLISTS[code], timeout=30)
-        reponse.raise_for_status()
-        reponse.encoding = "utf-8"
-        copie.write_text(reponse.text, encoding="utf-8")
-        return reponse.text
-    except requests.RequestException:
-        if copie.exists():
-            return copie.read_text(encoding="utf-8")
-        raise
+    for essai in range(3):  # 3 essais : une coupure passagère ne doit pas faire échouer la liste
+        try:
+            reponse = requests.get(PLAYLISTS[code], timeout=30)
+            reponse.raise_for_status()
+            reponse.encoding = "utf-8"
+            copie.write_text(reponse.text, encoding="utf-8")
+            return reponse.text
+        except requests.RequestException:
+            if essai < 2:
+                time.sleep(3 * (essai + 1))
+    if copie.exists():
+        return copie.read_text(encoding="utf-8")
+    raise RuntimeError("liste introuvable sur GitHub (réessai automatique plus tard)")
 
 
 # ---------- 2. Tester un flux ----------
@@ -475,6 +481,7 @@ def verifier_pays(code):
             "chaines": valides,
         }, ensure_ascii=False), encoding="utf-8")
     except Exception as erreur:  # on note l'erreur pour l'afficher dans la page
+        print(f"[verification] {code} : échec — {type(erreur).__name__}: {erreur}", flush=True)
         EN_COURS[code]["erreur"] = str(erreur)
         time.sleep(5)
     finally:
@@ -495,17 +502,35 @@ def lancer_verification(code):
     return EN_COURS[code]
 
 
-def prechauffer():
-    """Au démarrage : teste les listes principales avant même la première visite."""
-    for code in PRECHAUFFAGE:
-        resultat = lire_resultat(code)
-        if resultat and time.time() - resultat["date"] < DUREE_VERIFICATION:
-            continue
-        with VERROU:
-            if code in EN_COURS:
-                continue
-            EN_COURS[code] = nouvel_avancement()
-        verifier_pays(code)  # l'une après l'autre, pour ne pas surcharger le serveur
+def entretien():
+    """Tâche de fond permanente : garde TOUTES les listes prêtes à l'avance.
+
+    - au démarrage : prépare tous les pays (dans l'ordre du menu), puis les thèmes,
+      puis les langues (les plus grosses listes, en dernier) ;
+    - ensuite : reteste chaque liste un peu avant qu'elle ait 6 heures.
+    Résultat : quand un visiteur change de pays, la liste est déjà prête.
+    Les listes sont préparées l'une après l'autre, pour ne pas surcharger le serveur.
+    """
+    ordre = list(PAYS) + list(THEMES) + list(LANGUES)
+    while True:
+        for code in ordre:
+            try:
+                resultat = lire_resultat(code)
+                if resultat and time.time() - resultat["date"] < DUREE_VERIFICATION - MARGE_RENOUVELLEMENT:
+                    continue  # encore fraîche
+                with VERROU:
+                    avancement = EN_COURS.get(code)
+                    if avancement and "erreur" not in avancement:
+                        continue  # déjà en cours (lancée par un visiteur)
+                    EN_COURS[code] = nouvel_avancement()
+                verifier_pays(code)
+                with VERROU:
+                    # Échec (GitHub injoignable…) : on réessaiera au prochain tour
+                    if "erreur" in EN_COURS.get(code, {}):
+                        del EN_COURS[code]
+            except Exception:  # la tâche d'entretien ne doit jamais s'arrêter
+                time.sleep(30)
+        time.sleep(PAUSE_ENTRETIEN)
 
 
 def preparer(chaines, masquees):
@@ -801,8 +826,8 @@ def stats():
                     "verifications_en_cours": list(EN_COURS)})
 
 
-# Les listes principales sont préparées dès que le serveur démarre
-threading.Thread(target=prechauffer, daemon=True).start()
+# Toutes les listes sont préparées dès que le serveur démarre, puis renouvelées
+threading.Thread(target=entretien, daemon=True).start()
 
 
 if __name__ == "__main__":
