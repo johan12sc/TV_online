@@ -663,6 +663,161 @@ body.en-recherche .filtres { display: none; }
 }
 .toast.sortie { animation: toast-sortie .25s ease-in forwards; }
 
+/* =========================================================
+   TV'ON+ : bouton, cartes verrouillées, offre, compte
+   ========================================================= */
+.btn-plus {
+  display: inline-flex; align-items: center; gap: 5px;
+  height: 34px; padding: 0 11px;
+  border-radius: 999px;
+  background: var(--degrade); color: #fff;
+  font-weight: 800; font-size: .8rem; letter-spacing: .01em;
+  box-shadow: 0 4px 16px rgba(227, 18, 91, .35);
+  transition: transform var(--vitesse);
+}
+.btn-plus svg { width: 15px; height: 15px; color: #ffd76a; }
+.btn-plus:active { transform: scale(.94); }
+.btn-plus.abonne { background: rgba(255, 201, 77, .14); color: #ffd76a; box-shadow: none; }
+
+/* Carte d'une chaîne réservée à TV'ON+ : visible, mais on sent qu'il manque quelque chose */
+.carte.verrouillee .carte-visuel img,
+.carte.verrouillee .carte-initiales { filter: grayscale(.35) brightness(.6) blur(.4px); }
+.carte.verrouillee .carte-visuel::after {
+  content: ""; position: absolute; inset: 0;
+  background: linear-gradient(to top, rgba(0, 0, 0, .55), transparent 60%);
+}
+.carte-verrou {
+  position: absolute; bottom: 6px; left: 6px; z-index: 1;
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 3px 7px; border-radius: 5px;
+  font-size: .62rem; font-weight: 900; letter-spacing: .04em;
+  background: linear-gradient(135deg, #ffd76a, #ffb22e); color: #1a1205;
+}
+.carte-verrou svg { width: 11px; height: 11px; }
+.carte.verrouillee .carte-nom { color: rgba(255, 255, 255, .78); }
+
+/* Bannière « +120 chaînes avec TV'ON+ » */
+.promo {
+  display: flex; align-items: center; gap: 12px;
+  width: calc(100% - 2 * var(--marge)); margin: 22px var(--marge) 0;
+  padding: 14px 16px;
+  border-radius: 14px;
+  text-align: left;
+  background:
+    radial-gradient(120% 160% at 0% 0%, rgba(255, 201, 77, .22), transparent 55%),
+    linear-gradient(135deg, rgba(255, 90, 60, .22), rgba(227, 18, 91, .22));
+  border: 1px solid rgba(255, 201, 77, .25);
+  animation: monter .45s ease-out both;
+  transition: transform var(--vitesse);
+}
+.promo:active { transform: scale(.98); }
+.promo-icone {
+  width: 42px; height: 42px; border-radius: 12px; flex-shrink: 0;
+  display: grid; place-items: center;
+  background: linear-gradient(135deg, #ffd76a, #ffb22e); color: #1a1205;
+}
+.promo-texte { flex: 1; min-width: 0; display: grid; gap: 2px; }
+.promo-texte b { font-size: .98rem; }
+.promo-texte small { color: rgba(255, 255, 255, .75); font-size: .8rem; }
+.promo-fleche { color: rgba(255, 255, 255, .7); }
+
+/* Panneau (offre, compte) */
+.panneau-fermer { position: absolute; top: 10px; right: 12px; z-index: 2; background: var(--surface-2); }
+#panneau .feuille-contenu { padding-top: 14px; }
+
+.offre-vue, .compte-vue, .suivi-vue { display: flex; flex-direction: column; gap: 14px; padding-bottom: 6px; }
+.offre-entete { text-align: center; display: grid; justify-items: center; gap: 6px; }
+.offre-couronne {
+  width: 54px; height: 54px; border-radius: 16px;
+  display: grid; place-items: center;
+  background: linear-gradient(135deg, #ffd76a, #ffb22e); color: #1a1205;
+  box-shadow: 0 10px 30px rgba(255, 178, 46, .35);
+}
+.offre-couronne svg { width: 28px; height: 28px; }
+.offre-entete h2 { font-size: 1.35rem; font-weight: 900; letter-spacing: -.02em; line-height: 1.15; }
+.offre-entete h2 em { font-style: normal; background: var(--degrade); -webkit-background-clip: text; background-clip: text; color: transparent; }
+.offre-entete p { color: var(--discret); font-size: .9rem; }
+
+.avantages { list-style: none; margin: 0; padding: 0; display: grid; gap: 7px; font-size: .9rem; }
+.avantages li { display: flex; gap: 9px; align-items: flex-start; }
+.avantages li::before {
+  content: ""; flex-shrink: 0; width: 18px; height: 18px; margin-top: 1px; border-radius: 50%;
+  background: #2ecc71 url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='m6 12.5 4 4 8-9' fill='none' stroke='%23fff' stroke-width='3.2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center / 12px no-repeat;
+}
+
+.offres { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 4px; }
+.offre {
+  position: relative;
+  display: grid; justify-items: center; gap: 2px;
+  padding: 18px 6px 12px;
+  border-radius: 14px;
+  background: var(--surface-2);
+  border: 2px solid transparent;
+  transition: border-color var(--vitesse), transform var(--vitesse), background var(--vitesse);
+}
+.offre:active { transform: scale(.97); }
+.offre.actif { border-color: var(--accent); background: rgba(255, 61, 90, .1); }
+.offre-etiquette {
+  position: absolute; top: -10px; left: 50%; transform: translateX(-50%);
+  white-space: nowrap;
+  padding: 3px 8px; border-radius: 999px;
+  font-size: .64rem; font-weight: 900; letter-spacing: .03em;
+  background: var(--degrade); color: #fff;
+}
+.offre-nom { font-size: .82rem; font-weight: 700; color: var(--discret); }
+.offre.actif .offre-nom { color: var(--texte); }
+.offre-jour { font-size: 1.35rem; font-weight: 900; letter-spacing: -.02em; }
+.offre-jour small { font-size: .7rem; font-weight: 700; color: var(--discret); margin-left: 1px; }
+.offre-total { font-size: .7rem; color: var(--discret); }
+.offre-eco {
+  margin-top: 3px; padding: 1px 6px; border-radius: 5px;
+  font-size: .66rem; font-weight: 800;
+  background: rgba(46, 204, 113, .16); color: #5be39a;
+}
+
+.petit-titre { font-size: .75rem; text-transform: uppercase; letter-spacing: .1em; color: var(--discret); margin: 2px 0 -4px; }
+.methodes { display: flex; flex-wrap: wrap; gap: 8px; }
+.methode {
+  height: 40px; padding: 0 14px; border-radius: 10px;
+  background: var(--surface-2); border: 2px solid transparent;
+  font-weight: 700; font-size: .87rem;
+  transition: border-color var(--vitesse);
+}
+.methode.actif { border-color: var(--accent); background: rgba(255, 61, 90, .1); }
+
+.btn-payer, .btn-large { width: 100%; height: 52px; font-size: 1.02rem; }
+.rassurance { text-align: center; font-size: .76rem; color: var(--discret); margin-top: -4px; }
+.offre-erreur {
+  padding: 10px 12px; border-radius: 10px;
+  background: rgba(255, 61, 90, .14); color: #ff8094; font-size: .88rem;
+}
+
+.formulaire-compte { display: grid; gap: 10px; }
+.champ { display: grid; gap: 5px; font-size: .82rem; color: var(--discret); font-weight: 600; }
+.champ input {
+  height: 48px; padding: 0 14px;
+  border-radius: 12px; border: 1px solid var(--bord);
+  background: var(--surface-2); color: var(--texte);
+  font-size: 16px; outline: none;
+}
+.champ input:focus { border-color: var(--accent); }
+.champ input[name=pin] { letter-spacing: .5em; font-weight: 800; }
+.aide { font-size: .78rem; color: var(--discret); margin-top: -2px; }
+
+.compte-vue h2, .suivi-vue h2 { font-size: 1.35rem; font-weight: 900; letter-spacing: -.02em; }
+.compte-carte {
+  display: flex; align-items: center; gap: 12px;
+  padding: 14px; border-radius: 14px;
+  background: var(--surface-2);
+}
+.compte-carte:not(.premium) .offre-couronne { background: var(--surface-3); color: var(--discret); box-shadow: none; }
+.compte-carte div { display: grid; gap: 2px; }
+.compte-carte small { color: var(--discret); }
+
+.suivi-vue { align-items: center; text-align: center; padding: 18px 0 8px; }
+.anneau.grand { width: 54px; height: 54px; }
+.succes { font-size: 3.2rem; line-height: 1; animation: respirer 1.8s ease-in-out infinite; }
+
 /* ---------- Animations ---------- */
 @keyframes tourner { to { transform: rotate(360deg); } }
 @keyframes reflet { 0% { background-position: 200% 0; } 100% { background-position: -200% 0; } }
@@ -686,6 +841,12 @@ body.en-recherche .filtres { display: none; }
 /* =========================================================
    Tablette et ordinateur
    ========================================================= */
+@media (max-width: 420px) {
+  .btn-plus span { display: none; }
+  .btn-plus { width: 34px; padding: 0; justify-content: center; }
+  .marque .logo { font-size: 1.35rem; }
+}
+
 @media (min-width: 600px) {
   :root { --carte: 168px; --marge: 24px; }
   .options { grid-template-columns: repeat(3, 1fr); }

@@ -33,6 +33,9 @@
     <symbol id="i-droite" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></symbol>
     <symbol id="i-gauche" viewBox="0 0 24 24"><path d="m15 5-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></symbol>
     <symbol id="i-actualiser" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-couronne" viewBox="0 0 24 24"><path d="M3 7.5 7.5 11 12 4l4.5 7L21 7.5 19 18H5z" fill="currentColor"/><rect x="5" y="19.5" width="14" height="2" rx="1" fill="currentColor"/></symbol>
+    <symbol id="i-cadenas" viewBox="0 0 24 24"><rect x="4.5" y="10.5" width="15" height="10.5" rx="2.5" fill="currentColor"/><path d="M8 10.5V8a4 4 0 0 1 8 0v2.5" fill="none" stroke="currentColor" stroke-width="2.4"/></symbol>
+    <symbol id="i-compte" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4.2" fill="currentColor"/><path d="M3.5 21c.8-4.4 4.3-7 8.5-7s7.7 2.6 8.5 7z" fill="currentColor"/></symbol>
     <symbol id="i-plein-ecran" viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
   </svg>
 
@@ -45,9 +48,11 @@
     <nav class="nav-haut" aria-label="Navigation">
       <button data-vue="accueil" class="actif">Accueil</button>
       <button data-vue="maliste">Ma liste</button>
+      <button data-vue="compte">Mon compte</button>
     </nav>
 
     <div class="barre-actions">
+      <button class="btn-plus" id="btn-plus" hidden></button>
       <button class="btn-icone" id="btn-recherche" aria-label="Rechercher une chaîne" title="Rechercher (/)">
         <svg><use href="#i-recherche"/></svg>
       </button>
@@ -179,9 +184,9 @@
   <!-- ========== Navigation du bas (mobile) ========== -->
   <nav class="nav-bas" aria-label="Navigation principale">
     <button data-vue="accueil" class="actif"><svg><use href="#i-maison"/></svg><span>Accueil</span></button>
-    <button data-vue="recherche"><svg><use href="#i-recherche"/></svg><span>Rechercher</span></button>
     <button data-vue="maliste"><svg><use href="#i-coeur"/></svg><span>Ma liste</span></button>
     <button data-vue="pays"><svg><use href="#i-globe"/></svg><span>Pays</span></button>
+    <button data-vue="compte"><svg><use href="#i-compte"/></svg><span>Compte</span></button>
   </nav>
 
   <!-- ========== Panneau : choix du pays / thème / langue ========== -->
@@ -198,6 +203,16 @@
         <input id="feuille-champ" type="search" placeholder="Chercher un pays…" aria-label="Chercher un pays" autocomplete="off">
       </div>
       <div class="feuille-contenu" id="feuille-contenu"></div>
+    </div>
+  </div>
+
+  <!-- ========== Panneau : TV'ON+, compte, suivi du paiement ========== -->
+  <div class="feuille" id="panneau" hidden role="dialog" aria-modal="true">
+    <div class="feuille-fond" data-fermer></div>
+    <div class="feuille-boite">
+      <div class="feuille-poignee"></div>
+      <button class="btn-icone petit panneau-fermer" data-fermer aria-label="Fermer"><svg><use href="#i-fermer"/></svg></button>
+      <div class="feuille-contenu" id="panneau-contenu"></div>
     </div>
   </div>
 

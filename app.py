@@ -38,6 +38,7 @@ from flask import Flask, Response, abort, jsonify, render_template, request
 from requests.adapters import HTTPAdapter
 from werkzeug.middleware.proxy_fix import ProxyFix
 
+import paiements
 from cache_partage import CachePartage
 
 app = Flask(__name__)
@@ -45,6 +46,15 @@ app = Flask(__name__)
 app.wsgi_app = ProxyFix(app.wsgi_app, x_proto=1, x_host=1)
 # Les fichiers CSS/JS/icônes restent une journée dans le navigateur des visiteurs
 app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 24 * 3600
+# Session (compte TV'ON+) : cookie signé, valable 1 an, invisible pour le JavaScript
+app.config.update(
+    SECRET_KEY=os.environ.get("SECRET_KEY") or os.environ.get("CLE_RELAIS") or secrets.token_hex(32),
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=os.environ.get("SITE_URL", "").startswith("https")
+    or bool(os.environ.get("RENDER_EXTERNAL_URL")),
+    PERMANENT_SESSION_LIFETIME=365 * 24 * 3600,
+)
+app.register_blueprint(paiements.bp)
 
 # Adresse des playlists publiées par iptv-org (une par pays)
 URL_PAYS = "https://iptv-org.github.io/iptv/countries/{code}.m3u"
@@ -533,13 +543,28 @@ def entretien():
         time.sleep(PAUSE_ENTRETIEN)
 
 
-def preparer(chaines, masquees):
-    """Retire les chaînes masquées et ajoute le « lien » que le lecteur doit ouvrir."""
+def preparer(chaines, masquees, abonne=True):
+    """Retire les chaînes masquées et ajoute le « lien » que le lecteur doit ouvrir.
+
+    Chaînes TV'ON+ pour un visiteur non abonné : on montre la chaîne (nom, logo,
+    catégorie) mais on n'envoie AUCUNE adresse de flux. Le verrou est donc vérifié
+    par le serveur, pas seulement affiché par la page.
+    """
     prets = []
     for c in chaines:
         if c["url"] in masquees:
             continue
+        premium = paiements.chaine_premium(c)
+        if premium and not abonne:
+            prets.append({
+                "nom": c["nom"], "logo": c.get("logo", ""), "categorie": c.get("categorie", ""),
+                # identifiant stable mais qui ne révèle pas l'adresse du flux
+                "url": "premium:" + hashlib.sha256(c["url"].encode()).hexdigest()[:16],
+                "premium": True, "verrou": True,
+            })
+            continue
         c = dict(c)
+        c["premium"] = premium
         # « lien » = l'adresse directe, ou celle de notre relais
         if c.get("mode") == "direct":
             c["lien"] = c["url"]
@@ -610,28 +635,30 @@ def api_chaines():
         else:
             nouvelles = None
 
+    abonne = paiements.est_premium()
     if nouvelles is not None:
-        reponse["chaines"] = preparer(nouvelles, lire_masquees())
+        reponse["chaines"] = preparer(nouvelles, lire_masquees(), abonne)
         reponse["recues"] = depuis + len(nouvelles)
         return jsonify(reponse)
 
     # Liste prête (si une revérification tourne, on montre l'ancienne en attendant).
     # Elle est préparée et compressée UNE fois, puis resservie à tous les visiteurs
     # tant que ni la liste ni les chaînes masquées n'ont changé.
+    # Deux versions par liste : abonnés et non abonnés
     version = (resultat["date"], version_fichier(FICHIER_MASQUEES))
-    memo = LISTES_PRETES.get(code)
+    memo = LISTES_PRETES.get((code, abonne))
     if not memo or memo[0] != version:
         corps = json.dumps({
             "etat": "pret",
-            "chaines": preparer(resultat["chaines"], lire_masquees()),
+            "chaines": preparer(resultat["chaines"], lire_masquees(), abonne),
             "total": resultat["total"],
             "date": resultat["date"],
         }, ensure_ascii=False).encode("utf-8")
-        memo = LISTES_PRETES[code] = (version, corps, gzip.compress(corps, 6))
+        memo = LISTES_PRETES[(code, abonne)] = (version, corps, gzip.compress(corps, 6))
     return reponse_compressee(memo[1], memo[2], "application/json")
 
 
-# {code: (version, json, json compressé)}
+# {(code, abonné ?): (version, json, json compressé)}
 LISTES_PRETES = {}
 
 
@@ -828,6 +855,8 @@ def stats():
 
 # Toutes les listes sont préparées dès que le serveur démarre, puis renouvelées
 threading.Thread(target=entretien, daemon=True).start()
+# Comptes et paiement TV'ON+
+paiements.demarrer()
 
 
 if __name__ == "__main__":

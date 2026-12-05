@@ -51,5 +51,21 @@ Puis ouvrir http://localhost:5000
 | `SITE_URL` | Adresse publique du site, ex. `https://tv-on.herokuapp.com` |
 | `CACHE_RELAIS_MO` | Mémoire du cache vidéo partagé (défaut 200) |
 | `THREADS` | Demandes traitées en même temps (défaut 128) |
+| `DATABASE_URL` | Base PostgreSQL (fournie par Heroku Postgres) — comptes et paiements |
+| `SECRET_KEY` | Clé qui signe les sessions des comptes (sinon `CLE_RELAIS` est utilisée) |
+| `JEKO_API_KEY`, `JEKO_API_KEY_ID` | Clé API Jèko et son identifiant |
+| `JEKO_STORE_ID` | Identifiant du magasin Jèko |
+| `JEKO_WEBHOOK_SECRET` | Secret du webhook Jèko (affiché une seule fois à sa création) |
+
+## TV'ON+ (paiement Jèko)
+
+- Gratuit : généralistes, infos, musique… ; TV'ON+ : films, séries, sport,
+  animés, enfants, divertissement (`CATEGORIES_PREMIUM` dans `paiements.py`)
+- Offres et prix : `OFFRES` dans `paiements.py` (pass 24 h, semaine, mois)
+- Compte : numéro de téléphone + code à 4 chiffres
+- Paiement unique (pas de prélèvement automatique) via Jèko Checkout ;
+  validé uniquement par le webhook signé (`/webhooks/jeko`) ou par une
+  vérification directe auprès de Jèko
+- Tant que les variables `JEKO_*` sont absentes, tout reste gratuit
 
 Fichiers fournis : `Procfile` + `.python-version` (Heroku), `render.yaml` (Render).

@@ -305,9 +305,10 @@ function rendre({ doux = false } = {}) {
 
 // Bannière d'accueil : une chaîne « à la une », différente chaque jour
 function chaineVedette() {
-  const candidates = etat.chaines.filter(c => c.logo && (c.qualite === "FHD" || c.qualite === "HD"));
+  const libres = etat.chaines.filter(c => !c.verrou);
+  const candidates = libres.filter(c => c.logo && (c.qualite === "FHD" || c.qualite === "HD"));
   const generalistes = candidates.filter(c => c.cats.includes("Généraliste") || c.cats.includes("Infos"));
-  const liste = generalistes.length ? generalistes : candidates.length ? candidates : etat.chaines;
+  const liste = generalistes.length ? generalistes : candidates.length ? candidates : libres;
   if (!liste.length) return null;
   const jour = Math.floor(Date.now() / 86400000);
   return liste[(jour + teinte(etat.code || "")) % liste.length];
@@ -391,15 +392,18 @@ function rendreFiltres() {
 // --- Carte d'une chaîne ---
 function creerCarte(c, liste) {
   const b = document.createElement("button");
-  b.className = "carte" + (etat.active && etat.active.url === c.url ? " actif" : "");
+  b.className = "carte" + (etat.active && etat.active.url === c.url ? " actif" : "")
+    + (c.verrou ? " verrouillee" : "");
   b.dataset.url = c.url;
-  b.setAttribute("aria-label", `Regarder ${c.titre}`);
+  b.setAttribute("aria-label", c.verrou ? `${c.titre} — réservé à TV'ON+` : `Regarder ${c.titre}`);
   const enLecture = etat.active && etat.active.url === c.url;
   b.innerHTML = `
     <div class="carte-visuel" style="--teinte:${c.teinte}">
       <span class="carte-initiales"${c.logo ? " hidden" : ""}>${echapper(initiales(c.titre))}</span>
       ${c.qualite ? `<span class="badge ${c.qualite === "FHD" ? "fhd" : c.qualite === "4K" ? "uhd" : ""}">${c.qualite}</span>` : ""}
-      <span class="carte-direct${enLecture ? " lecture" : ""}">${enLecture ? "▶ EN COURS" : "DIRECT"}</span>
+      ${c.verrou
+        ? `<span class="carte-verrou"><svg><use href="#i-cadenas"/></svg>TV'ON+</span>`
+        : `<span class="carte-direct${enLecture ? " lecture" : ""}">${enLecture ? "▶ EN COURS" : "DIRECT"}</span>`}
       ${estFavori(c.url) ? `<span class="carte-coeur"><svg><use href="#i-coeur-plein"/></svg></span>` : ""}
     </div>
     <div class="carte-nom">${echapper(c.titre)}</div>
@@ -499,6 +503,9 @@ function rendreRangees(doux) {
       "Choisir un autre pays", ouvrirFeuille);
     return;
   }
+
+  const verrouillees = etat.chaines.filter(c => c.verrou).length;
+  if (verrouillees) boite.appendChild(creerPromo(verrouillees));
 
   const hd = etat.chaines.filter(c => c.qualite === "FHD" || c.qualite === "4K");
   if (hd.length >= 6) {
@@ -702,6 +709,7 @@ function remplirVignette(boite, c) {
 
 /** Lance une chaîne. liste = la liste dans laquelle on navigue ensuite (précédent / suivant). */
 function lire(c, liste = null) {
+  if (c.verrou) { ouvrirOffre(c); return; }
   // Si la chaîne est dans la liste actuelle, on prend sa version à jour (lien du relais…)
   c = etat.chaines.find(x => x.url === c.url) || c;
   if (liste && liste.length) etat.sequence = liste;
@@ -897,7 +905,7 @@ function chaineVoisine(c, sens) {
   if (i === -1) return liste[0];
   for (let pas = 1; pas <= liste.length; pas++) {
     const candidate = liste[(i + sens * pas + liste.length * pas) % liste.length];
-    if (!pannes[candidate.url]) return candidate;
+    if (!pannes[candidate.url] && !candidate.verrou) return candidate;
   }
   return null;
 }
@@ -1092,6 +1100,7 @@ function defilerVersContenu() {
 
 function allerA(vue) {
   if (vue === "pays") { ouvrirFeuille(); return; }
+  if (vue === "compte") { ouvrirCompte(); return; }
   if (vue === "recherche") { ouvrirRecherche(); return; }
   fermerRecherche(false);
   etat.vue = vue;
@@ -1150,7 +1159,8 @@ document.addEventListener("keydown", e => {
   if (e.ctrlKey || e.metaKey || e.altKey) return;
   const dansChamp = /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName);
   if (e.key === "Escape") {
-    if (!$("feuille").hidden) fermerFeuille();
+    if (!$("panneau").hidden) fermerPanneau();
+    else if (!$("feuille").hidden) fermerFeuille();
     else if (!$("recherche").hidden) fermerRecherche();
     return;
   }
@@ -1164,6 +1174,331 @@ document.addEventListener("keydown", e => {
   else if (touche === "m") video.muted = !video.muted;
   else if (touche === "l") basculerFavori(etat.active);
 });
+
+// ---------- TV'ON+ : compte et paiement ----------
+let compte = { paiement_actif: false, utilisateur: null, offres: [], methodes: [], offre_conseillee: "mois" };
+const choix = { offre: null, methode: "wave" };
+
+const prixJour = () => (compte.offres.find(o => o.code === "jour") || { prix: 0 }).prix;
+const fcfa = n => n.toLocaleString("fr-FR") + " F";
+const estAbonne = () => Boolean(compte.utilisateur && compte.utilisateur.premium);
+
+async function chargerCompte() {
+  try {
+    compte = await (await fetch("/api/compte")).json();
+  } catch { /* hors ligne : on garde l'état par défaut */ }
+  choix.offre = choix.offre || compte.offre_conseillee;
+  majBoutonPlus();
+  rappelFinAbonnement();
+}
+
+function dateCourte(secondes) {
+  return new Date(secondes * 1000).toLocaleDateString("fr-FR", { day: "numeric", month: "long" });
+}
+
+function majBoutonPlus() {
+  const bouton = $("btn-plus");
+  bouton.hidden = !compte.paiement_actif;
+  if (estAbonne()) {
+    bouton.classList.add("abonne");
+    bouton.innerHTML = `<svg><use href="#i-couronne"/></svg><span>TV'ON+</span>`;
+    bouton.title = `TV'ON+ actif jusqu'au ${dateCourte(compte.utilisateur.premium_jusqu_a)}`;
+  } else {
+    bouton.classList.remove("abonne");
+    bouton.innerHTML = `<svg><use href="#i-couronne"/></svg><span>TV'ON+</span>`;
+    bouton.title = "Débloquer toutes les chaînes";
+  }
+}
+
+function rappelFinAbonnement() {
+  if (!estAbonne()) return;
+  const restant = compte.utilisateur.premium_jusqu_a - Date.now() / 1000;
+  if (restant < 2 * 86400) {
+    toast(restant < 86400 ? "⏳ Ton TV'ON+ se termine aujourd'hui — prolonge-le en 1 clic"
+                          : "⏳ Ton TV'ON+ se termine demain");
+  }
+}
+
+/** Après connexion, déconnexion ou paiement : les listes changent (chaînes déverrouillées). */
+function rechargerApresCompte() {
+  Object.keys(localStorage).filter(k => k.startsWith("tv.liste.")).forEach(k => localStorage.removeItem(k));
+  majBoutonPlus();
+  chargerPays(etat.code);
+}
+
+// --- Bannière dans l'accueil ---
+function creerPromo(nombre) {
+  const meilleure = compte.offres.reduce((a, o) => (!a || o.prix / o.jours < a.prix / a.jours ? o : a), null);
+  const parJour = meilleure ? Math.round(meilleure.prix / meilleure.jours) : 0;
+  const promo = document.createElement("button");
+  promo.className = "promo";
+  promo.innerHTML = `
+    <span class="promo-icone"><svg><use href="#i-couronne"/></svg></span>
+    <span class="promo-texte">
+      <b>+${nombre} chaînes avec TV'ON+</b>
+      <small>Films, séries, sport, animés, enfants · dès ${parJour} F/jour</small>
+    </span>
+    <span class="promo-fleche"><svg><use href="#i-droite"/></svg></span>`;
+  promo.onclick = () => ouvrirOffre();
+  return promo;
+}
+
+// --- Panneau générique (offre, compte, suivi du paiement) ---
+function ouvrirPanneau(contenu) {
+  $("panneau-contenu").innerHTML = "";
+  $("panneau-contenu").append(...(Array.isArray(contenu) ? contenu : [contenu]));
+  $("panneau").hidden = false;
+  corps.classList.add("bloque");
+}
+
+function fermerPanneau() {
+  $("panneau").hidden = true;
+  corps.classList.remove("bloque");
+}
+$("panneau").addEventListener("click", e => { if (e.target.closest("[data-fermer]")) fermerPanneau(); });
+
+function element(html) {
+  const boite = document.createElement("div");
+  boite.innerHTML = html.trim();
+  return boite.firstElementChild;
+}
+
+// --- L'offre TV'ON+ ---
+function ouvrirOffre(chaine = null) {
+  if (!compte.paiement_actif) return;
+  if (estAbonne()) { ouvrirCompte(); return; }
+  const verrouillees = etat.chaines.filter(c => c.verrou);
+  // Exemples de catégories premium : seulement celles qui n'existent pas en gratuit
+  const gratuites = new Set(etat.chaines.filter(c => !c.verrou).flatMap(c => c.cats));
+  const exemples = [...new Set(verrouillees.flatMap(c => c.cats))].filter(n => !gratuites.has(n))
+    .slice(0, 5).join(", ").toLowerCase();
+
+  const vue = element(`<div class="offre-vue">
+    <div class="offre-entete">
+      <span class="offre-couronne"><svg><use href="#i-couronne"/></svg></span>
+      <h2>${chaine ? `Regarde <em>${echapper(chaine.titre)}</em> avec TV'ON+` : "Débloque tout TV'ON"}</h2>
+      <p>${verrouillees.length && exemples ? `+${verrouillees.length} chaînes : ${echapper(exemples)}…` : "Films, séries, sport, animés, chaînes enfants…"}</p>
+    </div>
+    <ul class="avantages">
+      <li><span>Toutes les chaînes, dans tous les pays</span></li>
+      <li><span>Activation immédiate après le paiement</span></li>
+      <li><span><b>Aucun prélèvement automatique</b> : tu paies seulement quand tu veux</span></li>
+    </ul>
+    <div class="offres" role="radiogroup" aria-label="Durée"></div>
+    <div class="etape-compte"></div>
+    <h4 class="petit-titre">Payer avec</h4>
+    <div class="methodes" role="radiogroup" aria-label="Moyen de paiement"></div>
+    <p class="offre-erreur" hidden></p>
+    <button class="btn btn-accent btn-payer"></button>
+    <p class="rassurance">🔒 Paiement sécurisé par Jèko · Wave, Orange Money, MTN, Moov, Djamo</p>
+  </div>`);
+
+  // Les durées : le prix ramené à la journée est mis en avant
+  const boiteOffres = vue.querySelector(".offres");
+  const dessinerOffres = () => {
+    boiteOffres.innerHTML = "";
+    compte.offres.forEach(o => {
+      const parJour = Math.round(o.prix / o.jours);
+      const economie = o.jours > 1 && prixJour() ? Math.round(100 - (o.prix / (o.jours * prixJour())) * 100) : 0;
+      const carte = element(`<button class="offre${o.code === choix.offre ? " actif" : ""}" role="radio" aria-checked="${o.code === choix.offre}">
+        ${o.code === compte.offre_conseillee ? `<span class="offre-etiquette">Meilleur prix</span>` : ""}
+        <span class="offre-nom">${echapper(o.nom)}</span>
+        <span class="offre-jour">${o.jours > 1 ? `${parJour} F<small>/jour</small>` : `${fcfa(o.prix)}`}</span>
+        <span class="offre-total">${o.jours > 1 ? `${fcfa(o.prix)} au total` : "pour essayer"}</span>
+        ${economie > 0 ? `<span class="offre-eco">−${economie} %</span>` : ""}
+      </button>`);
+      carte.onclick = () => { choix.offre = o.code; dessinerOffres(); majBoutonPayer(); };
+      boiteOffres.appendChild(carte);
+    });
+  };
+
+  const boiteMethodes = vue.querySelector(".methodes");
+  const dessinerMethodes = () => {
+    boiteMethodes.innerHTML = "";
+    compte.methodes.forEach(m => {
+      const puce = element(`<button class="methode${m.code === choix.methode ? " actif" : ""}" role="radio" aria-checked="${m.code === choix.methode}">${echapper(m.nom)}</button>`);
+      puce.onclick = () => { choix.methode = m.code; dessinerMethodes(); majBoutonPayer(); };
+      boiteMethodes.appendChild(puce);
+    });
+  };
+
+  // Pas encore de compte : numéro + code, juste avant de payer
+  const etapeCompte = vue.querySelector(".etape-compte");
+  if (!compte.utilisateur) etapeCompte.appendChild(formulaireCompte(true));
+
+  const bouton = vue.querySelector(".btn-payer");
+  const majBoutonPayer = () => {
+    const offre = compte.offres.find(o => o.code === choix.offre);
+    const methode = compte.methodes.find(m => m.code === choix.methode);
+    bouton.textContent = `Payer ${fcfa(offre.prix)} avec ${methode.nom}`;
+  };
+  bouton.onclick = async () => {
+    const erreur = vue.querySelector(".offre-erreur");
+    erreur.hidden = true;
+    bouton.disabled = true;
+    try {
+      if (!compte.utilisateur) await connecter(etapeCompte, true);
+      bouton.textContent = "Redirection vers le paiement…";
+      const reponse = await fetch("/api/payer", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ offre: choix.offre, methode: choix.methode }),
+      });
+      const donnees = await reponse.json();
+      if (!reponse.ok || !donnees.redirection) throw new Error(donnees.erreur || "Paiement impossible");
+      location.href = donnees.redirection;  // page de paiement Jèko
+    } catch (e) {
+      erreur.textContent = e.message;
+      erreur.hidden = false;
+      bouton.disabled = false;
+      majBoutonPayer();
+    }
+  };
+
+  dessinerOffres();
+  dessinerMethodes();
+  majBoutonPayer();
+  ouvrirPanneau(vue);
+}
+
+// --- Formulaire numéro + code ---
+function formulaireCompte(dansOffre = false) {
+  return element(`<form class="formulaire-compte" onsubmit="return false">
+    ${dansOffre ? `<h4 class="petit-titre">Ton accès</h4>` : ""}
+    <label class="champ">
+      <span>Numéro de téléphone</span>
+      <input name="telephone" type="tel" inputmode="tel" autocomplete="tel" placeholder="07 07 12 34 56" required>
+    </label>
+    <label class="champ">
+      <span>Code secret (4 chiffres)</span>
+      <input name="pin" type="password" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" autocomplete="current-password" placeholder="••••" required>
+    </label>
+    <p class="aide">Ton numéro te permet de retrouver TV'ON+ sur tous tes appareils. Nouveau ? Choisis simplement un code.</p>
+  </form>`);
+}
+
+/** Se connecte (ou crée le compte) avec le formulaire contenu dans `boite`. */
+async function connecter(boite, creer) {
+  const telephone = boite.querySelector("[name=telephone]").value;
+  const pin = boite.querySelector("[name=pin]").value;
+  if (!telephone.trim()) throw new Error("Entre ton numéro de téléphone");
+  if (!/^\d{4}$/.test(pin)) throw new Error("Le code doit avoir 4 chiffres");
+  const reponse = await fetch("/api/compte/connexion", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ telephone, pin, creer }),
+  });
+  const donnees = await reponse.json();
+  if (!reponse.ok) throw new Error(donnees.erreur || "Connexion impossible");
+  compte.utilisateur = donnees.utilisateur;
+  return donnees.utilisateur;
+}
+
+// --- Mon compte ---
+function ouvrirCompte() {
+  const u = compte.utilisateur;
+  if (!u) {
+    const vue = element(`<div class="compte-vue">
+      <h2>Mon compte</h2>
+      <p class="discret">Connecte-toi pour retrouver ton abonnement TV'ON+.</p>
+      <div class="emplacement"></div>
+      <p class="offre-erreur" hidden></p>
+      <button class="btn btn-accent btn-large">Continuer</button>
+    </div>`);
+    const formulaire = formulaireCompte();
+    vue.querySelector(".emplacement").appendChild(formulaire);
+    const bouton = vue.querySelector(".btn-large");
+    bouton.onclick = async () => {
+      const erreur = vue.querySelector(".offre-erreur");
+      erreur.hidden = true;
+      bouton.disabled = true;
+      try {
+        const utilisateur = await connecter(formulaire, true);
+        fermerPanneau();
+        toast(utilisateur.premium ? "👑 Bon retour sur TV'ON+ !" : "✅ Connecté");
+        rechargerApresCompte();
+      } catch (e) {
+        erreur.textContent = e.message;
+        erreur.hidden = false;
+        bouton.disabled = false;
+      }
+    };
+    ouvrirPanneau(vue);
+    return;
+  }
+
+  const vue = element(`<div class="compte-vue">
+    <h2>Mon compte</h2>
+    <div class="compte-carte${u.premium ? " premium" : ""}">
+      <span class="offre-couronne"><svg><use href="#i-couronne"/></svg></span>
+      <div>
+        <b>${u.premium ? "TV'ON+ actif" : "Accès gratuit"}</b>
+        <small>${u.premium ? `jusqu'au ${dateCourte(u.premium_jusqu_a)}` : "Les chaînes premium sont verrouillées"}</small>
+      </div>
+    </div>
+    <p class="discret petit">Numéro : ${echapper(u.telephone)}</p>
+    ${compte.paiement_actif ? `<button class="btn btn-accent btn-large" data-action="offre">${u.premium ? "Prolonger TV'ON+" : "Passer à TV'ON+"}</button>` : ""}
+    <button class="btn btn-verre btn-large" data-action="sortir">Se déconnecter</button>
+  </div>`);
+  const prolonger = vue.querySelector("[data-action=offre]");
+  if (prolonger) prolonger.onclick = () => ouvrirOffreForcee();
+  vue.querySelector("[data-action=sortir]").onclick = async () => {
+    await fetch("/api/compte/deconnexion", { method: "POST" }).catch(() => {});
+    compte.utilisateur = null;
+    fermerPanneau();
+    toast("Déconnecté");
+    rechargerApresCompte();
+  };
+  ouvrirPanneau(vue);
+}
+
+// Un abonné qui veut prolonger : on montre l'offre même s'il est déjà premium
+function ouvrirOffreForcee() {
+  const garde = compte.utilisateur;
+  compte.utilisateur = { ...garde, premium: false };
+  ouvrirOffre();
+  compte.utilisateur = garde;
+}
+
+// --- Retour de la page de paiement Jèko ---
+async function suivrePaiement(reference) {
+  history.replaceState(null, "", location.pathname);  // on nettoie l'adresse
+  const vue = element(`<div class="suivi-vue">
+    <div class="anneau grand"></div>
+    <h2>Vérification de ton paiement…</h2>
+    <p class="discret">Ne ferme pas la page, ça ne prend que quelques secondes.</p>
+  </div>`);
+  ouvrirPanneau(vue);
+  const fin = Date.now() + 3 * 60 * 1000;
+  while (Date.now() < fin) {
+    try {
+      const reponse = await fetch(`/api/paiement/${encodeURIComponent(reference)}`);
+      const donnees = await reponse.json();
+      if (donnees.statut === "success") {
+        compte.utilisateur = donnees.utilisateur;
+        vue.innerHTML = `<div class="succes">👑</div>
+          <h2>Bienvenue dans TV'ON+ !</h2>
+          <p class="discret">Toutes les chaînes sont débloquées jusqu'au <b>${dateCourte(donnees.utilisateur.premium_jusqu_a)}</b>.</p>
+          <button class="btn btn-accent btn-large" data-fermer>Regarder maintenant</button>`;
+        rechargerApresCompte();
+        return;
+      }
+      if (donnees.statut === "error" || !reponse.ok) {
+        vue.innerHTML = `<div class="succes">😕</div>
+          <h2>Le paiement n'a pas abouti</h2>
+          <p class="discret">Aucun montant n'a été débité. Tu peux réessayer, ou choisir un autre moyen de paiement.</p>
+          <button class="btn btn-accent btn-large">Réessayer</button>`;
+        vue.querySelector("button").onclick = () => ouvrirOffre();
+        return;
+      }
+    } catch { /* réseau : on réessaie */ }
+    await attendre(2500);
+  }
+  vue.innerHTML = `<div class="succes">⏳</div>
+    <h2>Paiement en cours de confirmation</h2>
+    <p class="discret">L'opérateur met un peu de temps. TV'ON+ s'activera tout seul dès la confirmation : recharge la page dans quelques minutes.</p>
+    <button class="btn btn-verre btn-large" data-fermer>D'accord</button>`;
+}
+
+$("btn-plus").addEventListener("click", () => ouvrirOffre());
 
 // ---------- Petits messages ----------
 function toast(texte) {
@@ -1183,5 +1518,9 @@ function toast(texte) {
   const memorise = stock.lire("pays", null);
   const code = [demande, memorise, "fr"].find(c => c && NOMS.has(c));
   majBarre();
-  chargerPays(code);
+  chargerCompte().then(() => {
+    chargerPays(code);
+    const reference = new URLSearchParams(location.search).get("paiement");
+    if (reference) suivrePaiement(reference);
+  });
 })();
