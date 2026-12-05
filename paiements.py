@@ -55,6 +55,12 @@ JEKO_MAGASIN = os.environ.get("JEKO_STORE_ID", "")
 JEKO_SECRET_WEBHOOK = os.environ.get("JEKO_WEBHOOK_SECRET", "")
 
 PAIEMENT_ACTIF = all([JEKO_CLE, JEKO_CLE_ID, JEKO_MAGASIN, JEKO_SECRET_WEBHOOK])
+# Sécurité : chez un hébergeur (Heroku, Render), sans base PostgreSQL les abonnements
+# seraient effacés au redémarrage -> paiement coupé, tout reste gratuit.
+EN_LIGNE = bool(os.environ.get("DYNO") or os.environ.get("RENDER"))
+BASE_MANQUANTE = PAIEMENT_ACTIF and EN_LIGNE and not base.POSTGRES
+if BASE_MANQUANTE:
+    PAIEMENT_ACTIF = False
 
 ESSAIS_PIN_MAX = 5                # erreurs de PIN autorisées…
 BLOCAGE_PIN = 15 * 60             # … avant 15 min de blocage
@@ -354,5 +360,8 @@ def demarrer():
     if PAIEMENT_ACTIF:
         threading.Thread(target=reconciliation, daemon=True).start()
         print("[paiement] TV'ON+ actif (Jèko configuré)", flush=True)
+    elif BASE_MANQUANTE:
+        print("[paiement] DÉSACTIVÉ : clés Jèko présentes mais pas de base PostgreSQL "
+              "(DATABASE_URL). Ajoute Heroku Postgres.", flush=True)
     else:
         print("[paiement] désactivé : clés Jèko absentes, toutes les chaînes sont gratuites", flush=True)
