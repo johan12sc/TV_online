@@ -145,9 +145,11 @@ MARGE_RENOUVELLEMENT = 45 * 60     # on renouvelle 45 min avant les 6 heures
 PAUSE_ENTRETIEN = 5 * 60           # le tour des listes est refait toutes les 5 minutes
 
 # Numéro de version des fichiers CSS/JS : force les navigateurs à prendre la nouvelle version
-VERSION_FICHIERS = str(int(max(
-    f.stat().st_mtime for f in (Path(__file__).parent / "static").glob("*.*")
-)))
+# Empreinte du contenu des fichiers du site : elle change dès qu'un fichier change,
+# donc chaque déploiement force les navigateurs à prendre la nouvelle version.
+VERSION_FICHIERS = hashlib.sha256(b"".join(
+    f.read_bytes() for f in sorted((Path(__file__).parent / "static").glob("*.*"))
+)).hexdigest()[:12]
 
 # On se présente comme un navigateur, depuis notre page web.
 # Adresse publique du site : variable SITE_URL (Heroku, VPS…), sinon celle fournie
