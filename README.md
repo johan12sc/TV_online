@@ -61,7 +61,7 @@ Puis ouvrir http://localhost:5000
 
 - Gratuit : généralistes, infos, musique… ; TV'ON+ : films, séries, sport,
   animés, enfants, divertissement (`CATEGORIES_PREMIUM` dans `paiements.py`)
-- Offres et prix : `OFFRES` dans `paiements.py` (pass 24 h 500 F, semaine 1 500 F, mois 5 000 F)
+- Offres et prix : `OFFRES` dans `paiements.py` (pass 24 h 500 F, semaine 2 500 F, mois 7 500 F)
 - Compte : numéro de téléphone + code à 4 chiffres
 - Paiement unique (pas de prélèvement automatique) via Jèko Checkout ;
   validé uniquement par le webhook signé (`/webhooks/jeko`) ou par une
