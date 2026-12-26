@@ -34,16 +34,16 @@ from pathlib import Path
 from urllib.parse import urlencode, urljoin
 
 import requests
-from flask import Flask, Response, abort, jsonify, render_template, request
-from requests.adapters import HTTPAdapter
+from flask import Flask, Response, abort, g, jsonify, redirect, render_template, request
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 import paiements
 from cache_partage import CachePartage
+from securite import AdaptateurPublic, Limiteur, type_sans_danger
 
 app = Flask(__name__)
-# Sur Render, le site est derrière un relais : on récupère la vraie adresse (https)
-app.wsgi_app = ProxyFix(app.wsgi_app, x_proto=1, x_host=1)
+# Sur Render, le site est derrière un relais : on récupère le https et l'adresse IP du visiteur
+app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=0)
 # Les fichiers CSS/JS/icônes restent une journée dans le navigateur des visiteurs
 app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 24 * 3600
 # Session (compte TV'ON+) : cookie signé, valable 1 an, invisible pour le JavaScript
@@ -51,10 +51,53 @@ app.config.update(
     SECRET_KEY=os.environ.get("SECRET_KEY") or os.environ.get("CLE_RELAIS") or secrets.token_hex(32),
     SESSION_COOKIE_SAMESITE="Lax",
     SESSION_COOKIE_SECURE=os.environ.get("SITE_URL", "").startswith("https")
-    or bool(os.environ.get("RENDER_EXTERNAL_URL")),
+    or bool(os.environ.get("RENDER_EXTERNAL_URL") or os.environ.get("DYNO")),
     PERMANENT_SESSION_LIFETIME=365 * 24 * 3600,
+    MAX_CONTENT_LENGTH=64 * 1024,  # nos envois sont minuscules : tout gros envoi est refusé
 )
 app.register_blueprint(paiements.bp)
+
+
+@app.before_request
+def forcer_https():
+    """En ligne, renvoie http:// vers https:// (numéros et codes PIN ne circulent jamais en clair).
+
+    L'en-tête X-Forwarded-Proto est ajouté par l'hébergeur : en local, rien ne change.
+    """
+    if request.headers.get("X-Forwarded-Proto") == "http" and request.path != "/sante":
+        # 308 : comme 301, mais un envoi (POST) reste un envoi
+        return redirect(request.url.replace("http://", "https://", 1), code=308)
+
+
+@app.before_request
+def preparer_nonce():
+    g.nonce = secrets.token_urlsafe(16)  # autorise uniquement NOTRE script écrit dans la page
+
+
+@app.after_request
+def entetes_securite(reponse):
+    if request.path == "/relais":
+        # Contenu venu d'ailleurs : même ouvert directement, il ne peut rien exécuter
+        regles = "default-src 'none'; sandbox"
+    else:
+        regles = (
+            "default-src 'self'; "
+            f"script-src 'self' 'nonce-{g.get('nonce', '')}'; "
+            "style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data: https: http:; "       # logos des chaînes
+            "media-src 'self' blob: https:; connect-src 'self' https:; "  # flux directs
+            "worker-src 'self' blob:; "                 # hls.js
+            "object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+    reponse.headers["Content-Security-Policy"] = regles
+    reponse.headers["X-Content-Type-Options"] = "nosniff"
+    reponse.headers["X-Frame-Options"] = "DENY"
+    reponse.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    if request.is_secure:
+        reponse.headers["Strict-Transport-Security"] = "max-age=15552000"
+    if request.path.startswith("/api/compte") or request.path.startswith("/api/paiement"):
+        reponse.headers["Cache-Control"] = "no-store"
+    return reponse
+
 
 # Adresse des playlists publiées par iptv-org (une par pays)
 URL_PAYS = "https://iptv-org.github.io/iptv/countries/{code}.m3u"
@@ -142,6 +185,9 @@ SEUIL_SIGNALEMENTS = 3             # signalements avant de masquer une chaîne q
 # Préparation automatique : le serveur reteste chaque liste un peu AVANT qu'elle expire,
 # pour qu'un visiteur ne tombe jamais sur une liste à préparer
 MARGE_RENOUVELLEMENT = 45 * 60     # on renouvelle 45 min avant les 6 heures
+# Bouton « Retester » : limites communes à tous les visiteurs, pour ne pas surcharger le serveur
+DELAI_ENTRE_FORCAGES = 10 * 60     # une même liste est retestée à la demande au plus toutes les 10 min
+MAX_VERIFICATIONS = 2              # pas de retest à la demande si 2 listes sont déjà en test
 PAUSE_ENTRETIEN = 5 * 60           # le tour des listes est refait toutes les 5 minutes
 
 # Numéro de version des fichiers CSS/JS : force les navigateurs à prendre la nouvelle version
@@ -173,8 +219,20 @@ CACHE_RELAIS = CachePartage(CACHE_RELAIS_MO * 1024 * 1024, MAX_MORCEAU)
 
 # Connexions réutilisées vers les serveurs des chaînes (plus rapide qu'une nouvelle à chaque morceau)
 SESSION_RELAIS = requests.Session()
-SESSION_RELAIS.mount("http://", HTTPAdapter(pool_connections=50, pool_maxsize=200, max_retries=0))
-SESSION_RELAIS.mount("https://", HTTPAdapter(pool_connections=50, pool_maxsize=200, max_retries=0))
+SESSION_RELAIS.trust_env = False
+_ADAPTATEUR = AdaptateurPublic(pool_connections=50, pool_maxsize=200, max_retries=0)
+SESSION_RELAIS.mount("http://", _ADAPTATEUR)
+SESSION_RELAIS.mount("https://", _ADAPTATEUR)
+
+
+def aller_chercher(url, **options):
+    """Comme requests.get, mais refuse les adresses internes (tests des chaînes)."""
+    session_test = requests.Session()  # neuve : pas de cookies partagés entre les chaînes
+    session_test.trust_env = False
+    session_test.mount("http://", _ADAPTATEUR)
+    session_test.mount("https://", _ADAPTATEUR)
+    return session_test.get(url, **options)
+
 
 # Clé secrète qui signe les liens du relais : sans elle, personne ne peut se servir
 # de notre serveur pour télécharger n'importe quoi sur Internet
@@ -184,9 +242,11 @@ CLE_RELAIS = os.environ.get("CLE_RELAIS", secrets.token_hex(16)).encode()
 #   {code: {"fait": 12, "total": 208, "chaines": [chaînes déjà validées]}}
 EN_COURS = {}
 VERROU = threading.Lock()
+DERNIERS_FORCAGES = {}  # {code: date du dernier retest demandé par un visiteur}
 
-# Signalements reçus depuis le démarrage : {url: nombre}
+# Signalements reçus depuis le démarrage : {url: {adresses IP différentes}}
 SIGNALEMENTS = {}
+LIMITE_SIGNALEMENTS = Limiteur(30, 10 * 60)  # par adresse IP
 EN_CONTROLE = set()  # chaînes en train d'être retestées après un signalement
 
 
@@ -280,7 +340,7 @@ def lire_playlist_hls(url, entetes):
     Renvoie (lignes, adresse finale après redirection, CORS autorisé ?)
     ou None si ce n'est pas une playlist HLS valide.
     """
-    reponse = requests.get(url, headers=entetes, timeout=DELAI, stream=True)
+    reponse = aller_chercher(url, headers=entetes, timeout=DELAI, stream=True)
     try:
         if reponse.status_code != 200:
             return None
@@ -322,7 +382,7 @@ def flux_fonctionne(chaine):
                 return None
             if any(l.startswith("#EXTINF") for l in lignes):
                 # Dernier niveau : on teste le dernier morceau de vidéo
-                segment = requests.get(liens[-1], headers=entetes, timeout=DELAI, stream=True)
+                segment = aller_chercher(liens[-1], headers=entetes, timeout=DELAI, stream=True)
                 segment.close()
                 if segment.status_code not in (200, 206):
                     return None
@@ -336,26 +396,46 @@ def flux_fonctionne(chaine):
 
 
 # ---------- Relais : notre serveur va chercher le flux à la place du navigateur ----------
-def signer(url, ua="", referer=""):
-    texte = f"{url}\n{ua}\n{referer}".encode()
+PAS_EXPIRATION = 6 * 3600
+
+
+def expiration():
+    """Date de fin des liens créés maintenant (dans 12 à 18 h).
+
+    Arrondie : tous les liens d'une même période sont identiques, donc la liste
+    préparée peut être resservie à tous les visiteurs.
+    """
+    return (int(time.time()) // PAS_EXPIRATION + 3) * PAS_EXPIRATION
+
+
+def signer(url, ua, referer, fin, premium):
+    texte = f"{url}\n{ua}\n{referer}\n{fin}\n{int(premium)}".encode()
     return hmac.new(CLE_RELAIS, texte, hashlib.sha256).hexdigest()[:24]
 
 
-def lien_relais(url, ua="", referer=""):
-    """Adresse (sur notre site) qui renvoie le contenu de `url`."""
+def lien_relais(url, ua="", referer="", premium=False):
+    """Adresse (sur notre site) qui renvoie le contenu de `url`.
+
+    Le lien expire ; s'il est « premium », le relais exige en plus un abonnement actif :
+    le copier à quelqu'un d'autre ne sert à rien.
+    """
+    fin = expiration()
     parametres = {"u": url}
     if ua:
         parametres["ua"] = ua
     if referer:
         parametres["r"] = referer
-    parametres["s"] = signer(url, ua, referer)
+    if premium:
+        parametres["p"] = "1"
+    parametres["e"] = fin
+    parametres["s"] = signer(url, ua, referer, fin, premium)
     return "/relais?" + urlencode(parametres)
 
 
-def reecrire_playlist(texte, base, ua, referer):
+def reecrire_playlist(texte, base, ua, referer, premium=False):
     """Dans un .m3u8, remplace chaque lien par un lien qui passe par notre relais."""
     def via_relais(lien):
-        return lien_relais(urljoin(base, lien), ua, referer)
+        return lien_relais(urljoin(base, lien), ua, referer, premium)
 
     lignes = []
     for ligne in texte.splitlines():
@@ -429,12 +509,12 @@ def trouver_chaine(url):
     return None
 
 
-def recontroler(chaine):
+def recontroler(chaine, ip):
     """Un visiteur n'a pas pu lire la chaîne : le serveur la reteste lui-même.
 
     - le serveur ne la lit pas non plus -> elle est morte : masquée pour tout le monde ;
     - le serveur la lit -> le problème vient peut-être du visiteur (réseau, pays…) :
-      on ne la masque qu'après plusieurs signalements.
+      on ne la masque qu'après les signalements de plusieurs personnes.
     """
     url = chaine["url"]
     try:
@@ -442,8 +522,10 @@ def recontroler(chaine):
             masquer(url)
             return
         with VERROU:
-            SIGNALEMENTS[url] = SIGNALEMENTS.get(url, 0) + 1
-            trop = SIGNALEMENTS[url] >= SEUIL_SIGNALEMENTS
+            SIGNALEMENTS.setdefault(url, set()).add(ip)
+            trop = len(SIGNALEMENTS[url]) >= SEUIL_SIGNALEMENTS
+            if trop:
+                del SIGNALEMENTS[url]
         if trop:
             masquer(url)
     finally:
@@ -514,6 +596,13 @@ def lancer_verification(code):
     return EN_COURS[code]
 
 
+def forcage_permis(code, resultat):
+    """Un visiteur peut-il faire retester cette liste maintenant ? (à appeler avec VERROU pris)"""
+    dernier = max(DERNIERS_FORCAGES.get(code, 0), resultat["date"] if resultat else 0)
+    en_test = sum("erreur" not in a for a in EN_COURS.values())
+    return time.time() - dernier >= DELAI_ENTRE_FORCAGES and en_test < MAX_VERIFICATIONS
+
+
 def entretien():
     """Tâche de fond permanente : garde TOUTES les listes prêtes à l'avance.
 
@@ -571,9 +660,23 @@ def preparer(chaines, masquees, abonne=True):
         if c.get("mode") == "direct":
             c["lien"] = c["url"]
         else:
-            c["lien"] = lien_relais(c["url"], c.get("ua", ""), c.get("referer", ""))
+            c["lien"] = lien_relais(c["url"], c.get("ua", ""), c.get("referer", ""), premium)
         prets.append(c)
     return prets
+
+
+@app.route("/api/lien", methods=["POST"])
+def api_lien():
+    """Redonne un lien valide pour une chaîne gardée sur le téléphone (favoris, récents)."""
+    donnees = request.get_json(silent=True)
+    url = donnees.get("url") if isinstance(donnees, dict) else None
+    chaine = trouver_chaine(url) if isinstance(url, str) else None
+    if chaine is None:
+        return jsonify({"erreur": "chaîne inconnue"}), 404
+    pret = preparer([chaine], {}, paiements.est_premium())[0]
+    if pret.get("verrou"):
+        return jsonify({"erreur": "Réservé à TV'ON+"}), 403
+    return jsonify({"lien": pret["lien"]})
 
 
 @app.route("/")
@@ -628,6 +731,11 @@ def api_chaines():
         resultat = lire_resultat(code)
         a_jour = resultat and time.time() - resultat["date"] < DUREE_VERIFICATION
 
+        if forcer and not avancement:
+            forcer = forcage_permis(code, resultat)  # sinon : on renvoie la liste actuelle
+            if forcer:
+                DERNIERS_FORCAGES[code] = time.time()
+
         if not avancement and (forcer or not a_jour):
             avancement = lancer_verification(code)
 
@@ -648,7 +756,7 @@ def api_chaines():
     # Elle est préparée et compressée UNE fois, puis resservie à tous les visiteurs
     # tant que ni la liste ni les chaînes masquées n'ont changé.
     # Deux versions par liste : abonnés et non abonnés
-    version = (resultat["date"], version_fichier(FICHIER_MASQUEES))
+    version = (resultat["date"], version_fichier(FICHIER_MASQUEES), expiration())
     memo = LISTES_PRETES.get((code, abonne))
     if not memo or memo[0] != version:
         corps = json.dumps({
@@ -691,7 +799,7 @@ class TropGros(Exception):
     """Fichier trop gros pour être gardé en mémoire : on le transmet directement."""
 
 
-def telecharger_pour_relais(url, ua, referer):
+def telecharger_pour_relais(url, ua, referer, premium=False):
     """Télécharge un fichier du flux en entier (pour le cache partagé).
 
     Renvoie ({"corps", "type"}, taille, durée de vie dans le cache).
@@ -713,13 +821,13 @@ def telecharger_pour_relais(url, ua, referer):
                 raise TropGros()
         corps = b"".join(morceaux)
         adresse_finale = distant.url
-        type_mime = distant.headers.get("Content-Type", "video/mp2t")
+        type_mime = type_sans_danger(distant.headers.get("Content-Type", "video/mp2t"))
     finally:
         distant.close()
 
     if corps.lstrip().startswith(b"#EXTM3U"):
         # Playlist : on réécrit ses liens pour qu'ils passent aussi par le relais
-        texte = reecrire_playlist(corps.decode("utf-8", "ignore"), adresse_finale, ua, referer)
+        texte = reecrire_playlist(corps.decode("utf-8", "ignore"), adresse_finale, ua, referer, premium)
         corps = texte.encode("utf-8")
         return {"corps": corps, "type": "application/vnd.apple.mpegurl", "playlist": True}, \
             len(corps), DUREE_CACHE_PLAYLIST
@@ -754,7 +862,7 @@ def relais_direct(url, ua, referer):
     if "Content-Length" in distant.headers and "Content-Encoding" not in distant.headers:
         entetes_reponse["Content-Length"] = distant.headers["Content-Length"]
     return Response(transmettre(), status=distant.status_code,
-                    content_type=distant.headers.get("Content-Type", "video/mp2t"),
+                    content_type=type_sans_danger(distant.headers.get("Content-Type", "video/mp2t")),
                     headers=entetes_reponse)
 
 
@@ -770,15 +878,22 @@ def relais():
     referer = request.args.get("r", "")
     if not url.startswith(("http://", "https://")):
         abort(400)
-    if not hmac.compare_digest(request.args.get("s", ""), signer(url, ua, referer)):
+    fin = request.args.get("e", "")
+    premium = request.args.get("p") == "1"
+    attendu = signer(url, ua, referer, fin, premium)
+    if not hmac.compare_digest(request.args.get("s", "").encode(), attendu.encode()):
         abort(403)  # lien non signé par nous : refusé
+    if int(fin) < time.time():
+        abort(403)  # lien expiré : la page en redemande un
+    if premium and not paiements.acces_relais_premium():
+        abort(403)  # réservé aux abonnés, même avec un lien valide
 
     if "Range" in request.headers:
         return relais_direct(url, ua, referer)
 
     try:
-        fichier = CACHE_RELAIS.obtenir((url, ua, referer),
-                                       lambda: telecharger_pour_relais(url, ua, referer))
+        fichier = CACHE_RELAIS.obtenir((url, ua, referer, premium),
+                                       lambda: telecharger_pour_relais(url, ua, referer, premium))
     except TropGros:
         return relais_direct(url, ua, referer)
     except ErreurDistante as erreur:
@@ -791,15 +906,19 @@ def relais():
                         headers={"Cache-Control": "no-cache"})
     # Un morceau de vidéo ne change jamais : le navigateur (ou un CDN) peut le garder
     return Response(fichier["corps"], content_type=fichier["type"],
-                    headers={"Cache-Control": "public, max-age=300"})
+                    headers={"Cache-Control": f"{'private' if premium else 'public'}, max-age=300"})
 
 
 @app.route("/api/signaler", methods=["POST"])
 def api_signaler():
     """Le navigateur prévient qu'une chaîne n'a pas pu être lue : le serveur la reteste."""
-    url = (request.get_json(silent=True) or {}).get("url")
+    donnees = request.get_json(silent=True)
+    url = donnees.get("url") if isinstance(donnees, dict) else None
     if not isinstance(url, str) or not url:
         return jsonify({"erreur": "url manquante"}), 400
+    ip = request.remote_addr or ""
+    if not LIMITE_SIGNALEMENTS.prendre(ip):
+        return jsonify({"erreur": "Trop de signalements"}), 429
     # On n'accepte que des chaînes que l'on connaît (personne ne peut remplir le fichier)
     chaine = trouver_chaine(url)
     if chaine is None:
@@ -808,7 +927,7 @@ def api_signaler():
         if url in EN_CONTROLE:
             return jsonify({"ok": True})
         EN_CONTROLE.add(url)
-    threading.Thread(target=recontroler, args=(chaine,), daemon=True).start()
+    threading.Thread(target=recontroler, args=(chaine, ip), daemon=True).start()
     return jsonify({"ok": True})
 
 

@@ -219,7 +219,7 @@
   <!-- Petits messages en bas de l'écran -->
   <div class="toasts" id="toasts" aria-live="polite"></div>
 
-  <script>window.CATALOGUE = {{ catalogue | tojson }};</script>
+  <script nonce="{{ g.nonce }}">window.CATALOGUE = {{ catalogue | tojson }};</script>
   <!-- hls.js (copie locale) : lit les flux .m3u8 dans les navigateurs qui ne le font pas tout seuls -->
   <script src="{{ url_for('static', filename='hls.min.js') }}"></script>
   <script src="{{ url_for('static', filename='app.js', v=version) }}"></script>

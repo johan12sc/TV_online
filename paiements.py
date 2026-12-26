@@ -25,6 +25,7 @@ import requests
 from flask import Blueprint, jsonify, redirect, request, session
 
 import base
+from securite import Limiteur
 
 # ---------- Offres (prix en FCFA) ----------
 # « jour » sert à afficher le prix ramené à la journée : c'est lui que l'on met en avant.
@@ -64,8 +65,12 @@ if BASE_MANQUANTE:
 
 ESSAIS_PIN_MAX = 5                # erreurs de PIN autorisées…
 BLOCAGE_PIN = 15 * 60             # … avant 15 min de blocage
-_erreurs_pin = {}                 # {telephone: [dates des erreurs]}
-_verrou = threading.Lock()
+LIMITE_PIN = Limiteur(ESSAIS_PIN_MAX, BLOCAGE_PIN)  # par numéro
+# Par adresse IP : large, car beaucoup d'abonnés mobiles partagent la même adresse
+LIMITE_PIN_IP = Limiteur(30, BLOCAGE_PIN)
+LIMITE_CREATION_IP = Limiteur(20, 3600)
+LIMITE_PAYER = Limiteur(10, 10 * 60)                # demandes de paiement par compte
+_abonnes_recents = {}             # {id: (vérifié à, fin de l'abonnement)}
 
 bp = Blueprint("paiements", __name__)
 
@@ -73,7 +78,9 @@ bp = Blueprint("paiements", __name__)
 # ---------- Outils ----------
 def normaliser_telephone(texte):
     """« 07 07 12 34 56 », « +225 0707123456 » -> « +2250707123456 ». None si invalide."""
-    chiffres = re.sub(r"\D", "", texte or "")
+    if not isinstance(texte, str) or len(texte) > 40:
+        return None
+    chiffres = re.sub(r"[^0-9]", "", texte)
     if (texte or "").strip().startswith("+") or chiffres.startswith("00"):
         chiffres = chiffres[2:] if chiffres.startswith("00") else chiffres
     elif len(chiffres) == 10:
@@ -95,19 +102,7 @@ def pin_correct(pin, stocke):
 
 
 def pin_valide(pin):
-    return isinstance(pin, str) and re.fullmatch(r"\d{4}", pin) is not None
-
-
-def trop_d_erreurs(telephone):
-    with _verrou:
-        recentes = [d for d in _erreurs_pin.get(telephone, []) if time.time() - d < BLOCAGE_PIN]
-        _erreurs_pin[telephone] = recentes
-        return len(recentes) >= ESSAIS_PIN_MAX
-
-
-def noter_erreur(telephone):
-    with _verrou:
-        _erreurs_pin.setdefault(telephone, []).append(time.time())
+    return isinstance(pin, str) and re.fullmatch(r"[0-9]{4}", pin) is not None
 
 
 def utilisateur_courant():
@@ -125,6 +120,23 @@ def est_premium(utilisateur=None):
     return bool(utilisateur) and utilisateur["premium_jusqu_a"] > time.time()
 
 
+def acces_relais_premium():
+    """Comme est_premium(), mais garde un « oui » 60 s : le lecteur demande un fichier
+    toutes les quelques secondes, inutile d'interroger la base à chaque fois."""
+    if not PAIEMENT_ACTIF:
+        return True
+    identifiant, maintenant = session.get("uid"), time.time()
+    verifie, fin = _abonnes_recents.get(identifiant, (0, 0))
+    if maintenant - verifie < 60 and fin > maintenant:
+        return True
+    utilisateur = utilisateur_courant()
+    if not utilisateur or not est_premium(utilisateur):
+        _abonnes_recents.pop(identifiant, None)
+        return False
+    _abonnes_recents[identifiant] = (maintenant, utilisateur["premium_jusqu_a"])
+    return True
+
+
 def chaine_premium(chaine):
     categories = {c.strip().lower() for c in chaine.get("categorie", "").split(";")}
     return bool(categories & CATEGORIES_PREMIUM)
@@ -140,7 +152,7 @@ def profil(utilisateur):
 
 def json_requis():
     """Les actions sensibles n'acceptent que du JSON (protège contre les formulaires d'autres sites)."""
-    return request.is_json and request.get_json(silent=True) is not None
+    return request.is_json and isinstance(request.get_json(silent=True), dict)
 
 
 # ---------- Jèko ----------
@@ -178,18 +190,23 @@ def jeko_statut(jeko_id):
 
 def activer(paiement):
     """Paiement confirmé : on prolonge l'abonnement (une seule fois par paiement)."""
-    deja = base.executer("UPDATE paiements SET statut = 'success', paye_le = ? "
-                         "WHERE id = ? AND statut != 'success'", (time.time(), paiement["id"]))
-    if not deja:
-        return  # déjà activé (webhook reçu deux fois, ou vérification en même temps)
-    utilisateur = base.executer("SELECT * FROM utilisateurs WHERE id = ?",
-                                (paiement["utilisateur_id"],), un=True)
-    # Si l'abonnement court encore, on ajoute la durée à la suite : rien n'est perdu
-    debut = max(time.time(), utilisateur["premium_jusqu_a"])
-    fin = debut + OFFRES[paiement["offre"]]["duree"]
-    base.executer("UPDATE utilisateurs SET premium_jusqu_a = ? WHERE id = ?", (fin, utilisateur["id"]))
-    print(f"[paiement] {paiement['reference']} payé : {paiement['offre']} pour {utilisateur['telephone']}",
-          flush=True)
+    maintenant = time.time()
+    duree = float(OFFRES[paiement["offre"]]["duree"])
+    # Une seule transaction : le paiement n'est marqué « réussi » que si l'abonnement est
+    # bien prolongé. Si le serveur coupe au milieu, il reste « en cours » et sera repris.
+    with base.transaction() as sql:
+        active = sql("UPDATE paiements SET statut = 'success', paye_le = ? "
+                     "WHERE id = ? AND statut != 'success'", (maintenant, paiement["id"])).rowcount
+        if not active:
+            return  # déjà activé (webhook reçu deux fois, ou vérification en même temps)
+        # Si l'abonnement court encore, on ajoute la durée à la suite : rien n'est perdu.
+        # Calcul fait par la base : deux paiements simultanés s'additionnent correctement.
+        prolonge = sql("UPDATE utilisateurs SET premium_jusqu_a = "
+                       "CASE WHEN premium_jusqu_a > ? THEN premium_jusqu_a ELSE ? END + ? WHERE id = ?",
+                       (maintenant, maintenant, duree, paiement["utilisateur_id"])).rowcount
+        if prolonge != 1:
+            raise RuntimeError(f"compte introuvable pour le paiement {paiement['reference']}")
+    print(f"[paiement] {paiement['reference']} payé : {paiement['offre']}", flush=True)
 
 
 def verifier_aupres_de_jeko(paiement):
@@ -247,19 +264,31 @@ def api_connexion():
         return jsonify({"erreur": "Numéro de téléphone invalide"}), 400
     if not pin_valide(pin):
         return jsonify({"erreur": "Le code doit avoir 4 chiffres"}), 400
-    if trop_d_erreurs(telephone):
-        return jsonify({"erreur": "Trop d'essais. Réessaie dans 15 minutes."}), 429
+    ip = request.remote_addr or ""
 
     utilisateur = base.executer("SELECT * FROM utilisateurs WHERE telephone = ?", (telephone,), un=True)
     if utilisateur is None:
         if not donnees.get("creer"):
             return jsonify({"erreur": "Aucun compte avec ce numéro", "inconnu": True}), 404
+        if not LIMITE_CREATION_IP.prendre(ip):
+            return jsonify({"erreur": "Trop de comptes créés. Réessaie dans une heure."}), 429
         utilisateur = base.executer(
-            "INSERT INTO utilisateurs (telephone, pin_hash, cree_le) VALUES (?, ?, ?) RETURNING *",
+            "INSERT INTO utilisateurs (telephone, pin_hash, cree_le) VALUES (?, ?, ?) "
+            "ON CONFLICT (telephone) DO NOTHING RETURNING *",
             (telephone, hacher_pin(pin), time.time()), un=True)
-    elif not pin_correct(pin, utilisateur["pin_hash"]):
-        noter_erreur(telephone)
-        return jsonify({"erreur": "Code incorrect"}), 401
+        if utilisateur is None:  # compte créé au même instant par une autre demande
+            return jsonify({"erreur": "Réessaie dans un instant."}), 409
+    else:
+        # L'essai est compté AVANT de vérifier le code : envoyer beaucoup de demandes
+        # en même temps ne permet pas de dépasser la limite
+        if not LIMITE_PIN_IP.prendre(ip):
+            return jsonify({"erreur": "Trop d'essais. Réessaie dans 15 minutes."}), 429
+        if not LIMITE_PIN.prendre(telephone):
+            return jsonify({"erreur": "Trop d'essais. Réessaie dans 15 minutes."}), 429
+        if not pin_correct(pin, utilisateur["pin_hash"]):
+            return jsonify({"erreur": "Code incorrect"}), 401
+        LIMITE_PIN.rendre(telephone)
+        LIMITE_PIN_IP.rendre(ip)
 
     session.clear()
     session.permanent = True
@@ -285,8 +314,11 @@ def api_payer():
         return jsonify({"erreur": "Connecte-toi d'abord", "connexion": True}), 401
     donnees = request.get_json()
     offre, methode = donnees.get("offre"), donnees.get("methode")
-    if offre not in OFFRES or methode not in METHODES:
+    if not isinstance(offre, str) or not isinstance(methode, str) \
+            or offre not in OFFRES or methode not in METHODES:
         return jsonify({"erreur": "Offre ou moyen de paiement inconnu"}), 400
+    if not LIMITE_PAYER.prendre(utilisateur["id"]):
+        return jsonify({"erreur": "Trop de demandes. Réessaie dans quelques minutes."}), 429
 
     reference = f"TVON-{utilisateur['id']}-{int(time.time())}-{secrets.token_hex(3)}"
     montant = OFFRES[offre]["prix"]
@@ -335,7 +367,7 @@ def webhook_jeko():
     corps = request.get_data()  # le texte brut, exactement comme reçu (nécessaire pour la signature)
     attendu = hmac.new(JEKO_SECRET_WEBHOOK.encode(), corps, hashlib.sha256).hexdigest()
     signature = request.headers.get("Jeko-Signature", "").strip().lower()
-    if not JEKO_SECRET_WEBHOOK or not hmac.compare_digest(attendu, signature):
+    if not JEKO_SECRET_WEBHOOK or not hmac.compare_digest(attendu.encode(), signature.encode()):
         return jsonify({"erreur": "signature invalide"}), 401
 
     if request.headers.get("Jeko-Event") != "TRANSACTION_COMPLETED":

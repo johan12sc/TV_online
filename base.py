@@ -12,6 +12,7 @@ Les requêtes s'écrivent avec des « ? » ; ils sont convertis pour PostgreSQL.
 import os
 import sqlite3
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 
 ADRESSE = os.environ.get("DATABASE_URL", "")
@@ -85,6 +86,28 @@ def executer(requete, parametres=(), *, un=False, tous=False):
                 resultat = curseur.rowcount
             connexion.commit()  # aussi pour INSERT … RETURNING
             return resultat
+        finally:
+            connexion.close()
+
+
+@contextmanager
+def transaction():
+    """Plusieurs requêtes « tout ou rien » : à la moindre erreur, aucune n'est enregistrée.
+
+        with base.transaction() as sql:
+            sql("UPDATE …", (…))      # renvoie le curseur
+            sql("UPDATE …", (…))
+    """
+    if POSTGRES:
+        # Le pool valide à la fin du bloc, ou annule tout en cas d'erreur
+        with _pool.connection() as connexion:
+            yield lambda requete, parametres=(): connexion.execute(_sql(requete), parametres)
+        return
+    with _verrou_sqlite:
+        connexion = sqlite3.connect(_FICHIER)
+        try:
+            with connexion:  # valide à la fin du bloc, ou annule tout en cas d'erreur
+                yield connexion.execute
         finally:
             connexion.close()
 

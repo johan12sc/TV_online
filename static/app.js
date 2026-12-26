@@ -774,7 +774,27 @@ function lire(c, liste = null) {
   $("barre").classList.add("opaque");
 }
 
-function demarrerFlux(c, reconnexion = false) {
+/** Lien de lecture valide. Les liens du relais expirent : on en redemande un si besoin. */
+async function lienFrais(c) {
+  const lien = c.lien || c.url;
+  if (!lien.startsWith("/relais?")) return lien;
+  const fin = Number(new URLSearchParams(lien.slice(8)).get("e")) || 0;
+  if (fin * 1000 > Date.now() + 10 * 60 * 1000) return lien;
+  try {
+    const reponse = await fetch("/api/lien", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url: c.url }),
+    });
+    if (reponse.status === 403) return null;  // réservé à TV'ON+
+    if (reponse.ok) c.lien = (await reponse.json()).lien;
+  } catch { /* hors ligne : on tente avec l'ancien lien */ }
+  return c.lien;
+}
+
+let numeroFlux = 0;
+
+async function demarrerFlux(c, reconnexion = false) {
+  const numero = ++numeroFlux;
   detruireFlux();
   etat.essaiMedia = false;
   remplirVignette($("voile-logo"), c);
@@ -801,7 +821,9 @@ function demarrerFlux(c, reconnexion = false) {
     setTimeout(() => { if (!etat.aDemarre) enPanne(c); }, DELAI_ABANDON),
   );
 
-  const source = c.lien || c.url;
+  const source = await lienFrais(c);
+  if (numero !== numeroFlux || etat.active !== c) return;  // autre chaîne choisie entre-temps
+  if (!source) { fermerLecteur(); ouvrirOffre(c); return; }
   if (window.Hls && Hls.isSupported()) {
     // Chrome, Firefox, Edge, Android : hls.js lit le .m3u8
     const hls = etat.hls = new Hls({
@@ -1168,7 +1190,7 @@ $("btn-pays").addEventListener("click", ouvrirFeuille);
 $("accroche-pays").addEventListener("click", ouvrirFeuille);
 $("btn-recherche").addEventListener("click", () => ($("recherche").hidden ? ouvrirRecherche() : fermerRecherche()));
 $("btn-reverifier").addEventListener("click", () => {
-  toast("On reteste toutes les chaînes…");
+  toast("Actualisation des chaînes…");
   chargerPays(etat.code, true);
 });
 
@@ -1401,7 +1423,7 @@ function ouvrirOffre(chaine = null) {
 
 // --- Formulaire numéro + code ---
 function formulaireCompte(dansOffre = false) {
-  return element(`<form class="formulaire-compte" onsubmit="return false">
+  const formulaire = element(`<form class="formulaire-compte">
     ${dansOffre ? `<h4 class="petit-titre">Ton accès</h4>` : ""}
     <label class="champ">
       <span>Numéro de téléphone</span>
@@ -1413,6 +1435,8 @@ function formulaireCompte(dansOffre = false) {
     </label>
     <p class="aide">Ton numéro te permet de retrouver TV'ON+ sur tous tes appareils. Nouveau ? Choisis simplement un code.</p>
   </form>`);
+  formulaire.addEventListener("submit", e => e.preventDefault());
+  return formulaire;
 }
 
 /** Se connecte (ou crée le compte) avec le formulaire contenu dans `boite`. */
