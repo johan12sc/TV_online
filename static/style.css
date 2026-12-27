@@ -641,6 +641,7 @@ body.en-recherche .filtres { display: none; }
 .option:hover { background: var(--surface-3); }
 .option.actif { border-color: var(--accent); background: rgba(255, 61, 90, .12); }
 .option .drapeau { font-size: 1.4rem; }
+.carte-direct.instable { background: rgba(0, 0, 0, .65); color: #ffc46b; }
 .option-texte { min-width: 0; }
 .option-texte small { display: block; color: var(--discret); font-weight: 500; font-size: .74rem; }
 .option.large { grid-column: 1 / -1; }

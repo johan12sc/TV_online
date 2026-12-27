@@ -97,11 +97,11 @@ function enrichir(c) {
   titre = titre.replace(/\(\d{3,4}[pi]\)/gi, "").replace(/\[[^\]]*\]/g, "")
     .replace(/\s{2,}/g, " ").trim() || c.nom;
   const cats = [...new Set((c.categorie || "Autres").split(";").map(traduire).filter(Boolean))];
-  return { ...c, titre, qualite, pas24, cats, teinte: teinte(titre) };
+  return { ...c, titre, qualite, pas24, cats, teinte: teinte(titre), fiable: c.fiable !== false };
 }
 
 // Version courte d'une chaîne, pour la garder dans la mémoire du téléphone
-const resume = c => ({ url: c.url, lien: c.lien, nom: c.nom, logo: c.logo, categorie: c.categorie, mode: c.mode });
+const resume = c => ({ url: c.url, lien: c.lien, nom: c.nom, logo: c.logo, categorie: c.categorie, mode: c.mode, fiable: c.fiable });
 
 // ---------- 2. Mémoire du téléphone ----------
 const stock = {
@@ -190,7 +190,8 @@ function appliquerListe(chaines, total, date) {
   etat.chaines = chaines
     .filter(c => !pannes[c.url])
     .map(enrichir)
-    .sort((a, b) => a.titre.localeCompare(b.titre, "fr", { sensitivity: "base" }));
+    // Les chaînes stables d'abord, partout (rangées, recherche, chaîne suivante…)
+    .sort((a, b) => b.fiable - a.fiable || a.titre.localeCompare(b.titre, "fr", { sensitivity: "base" }));
   etat.total = total;
   etat.date = date;
 }
@@ -344,7 +345,9 @@ function rendre({ doux = false } = {}) {
 
 // Bannière d'accueil : une chaîne « à la une », différente chaque jour
 function chaineVedette() {
-  const libres = etat.chaines.filter(c => !c.verrou);
+  const ouvertes = etat.chaines.filter(c => !c.verrou);
+  const stables = ouvertes.filter(c => c.fiable);
+  const libres = stables.length ? stables : ouvertes;
   const candidates = libres.filter(c => c.logo && (c.qualite === "FHD" || c.qualite === "HD"));
   const generalistes = candidates.filter(c => c.cats.includes("Généraliste") || c.cats.includes("Infos"));
   const liste = generalistes.length ? generalistes : candidates.length ? candidates : libres;
@@ -442,6 +445,7 @@ function creerCarte(c, liste) {
       ${c.qualite ? `<span class="badge ${c.qualite === "FHD" ? "fhd" : c.qualite === "4K" ? "uhd" : ""}">${c.qualite}</span>` : ""}
       ${c.verrou
         ? `<span class="carte-verrou"><svg><use href="#i-cadenas"/></svg>TV'ON+</span>`
+        : !c.fiable && !enLecture ? `<span class="carte-direct instable">INSTABLE</span>`
         : `<span class="carte-direct${enLecture ? " lecture" : ""}">${enLecture ? "▶ EN COURS" : "DIRECT"}</span>`}
       ${estFavori(c.url) ? `<span class="carte-coeur"><svg><use href="#i-coeur-plein"/></svg></span>` : ""}
     </div>
@@ -546,14 +550,23 @@ function rendreRangees(doux) {
   const verrouillees = etat.chaines.filter(c => c.verrou).length;
   if (verrouillees) boite.appendChild(creerPromo(verrouillees));
 
-  const hd = etat.chaines.filter(c => c.qualite === "FHD" || c.qualite === "4K");
+  const stables = etat.chaines.filter(c => c.fiable);
+  const instables = etat.chaines.filter(c => !c.fiable);
+  if (stables.length) {
+    const libresDabord = avecLogoDabord(stables).sort((a, b) => Boolean(a.verrou) - Boolean(b.verrou));
+    boite.appendChild(creerRangee("✅ Ça marche maintenant", libresDabord, { cle: "stables" }));
+  }
+  const hd = stables.filter(c => c.qualite === "FHD" || c.qualite === "4K");
   if (hd.length >= 6) {
     boite.appendChild(creerRangee("En haute définition", avecLogoDabord(hd), { cle: "hd" }));
   }
   categoriesDisponibles().slice(0, 25).forEach(([nom]) => {
-    const liste = avecLogoDabord(etat.chaines.filter(c => c.cats.includes(nom)));
-    boite.appendChild(creerRangee(nom, liste, { cle: "cat-" + nom, voirTout: () => ouvrirCategorie(nom) }));
+    const liste = avecLogoDabord(stables.filter(c => c.cats.includes(nom)));
+    if (liste.length) boite.appendChild(creerRangee(nom, liste, { cle: "cat-" + nom, voirTout: () => ouvrirCategorie(nom) }));
   });
+  if (instables.length) {
+    boite.appendChild(creerRangee("Moins stables · peuvent couper", avecLogoDabord(instables), { cle: "instables" }));
+  }
 
   if (doux) boite.querySelectorAll(".rangee").forEach(r => {
     if (positions[r.dataset.cle]) r.querySelector(".piste").scrollLeft = positions[r.dataset.cle];
@@ -892,8 +905,23 @@ video.addEventListener("playing", () => {
   etat.sautsAuto = 0;
   effacerMinuteurs();
   cacherVoile();
-  if (premiereFois) ajouterRecent(etat.active);
+  if (premiereFois) {
+    ajouterRecent(etat.active);
+    confirmerLecture(etat.active);
+  }
 });
+
+/** Après 12 s, si la vidéo a vraiment avancé, on le dit au serveur : la chaîne gagne en fiabilité. */
+function confirmerLecture(c) {
+  const depart = video.currentTime;
+  setTimeout(() => {
+    if (etat.active !== c || video.currentTime - depart < 8 || !video.videoWidth) return;
+    fetch("/api/lecture", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url: c.url }),
+    }).catch(() => {});
+  }, 12000);
+}
 
 /** Une chaîne ne passe pas. */
 function enPanne(c) {
@@ -998,7 +1026,7 @@ function majCartesActives() {
     const pastille = carte.querySelector(".carte-direct");
     if (pastille) {
       pastille.classList.toggle("lecture", Boolean(active));
-      pastille.textContent = active ? "▶ EN COURS" : "DIRECT";
+      pastille.textContent = active ? "▶ EN COURS" : pastille.classList.contains("instable") ? "INSTABLE" : "DIRECT";
     }
   });
 }
@@ -1062,12 +1090,16 @@ function majBoutonPays() {
   $("pays-nom").textContent = NOMS.get(etat.code) || "";
 }
 
+let compteurs = {};  // {code: nombre de chaînes stables}
+
 function remplirFeuille(filtre = "") {
   const q = normaliser(filtre.trim());
   const boite = $("feuille-contenu");
   boite.innerHTML = "";
   const section = (titre, liste, sousTitre, large = false) => {
-    const choix = liste.filter(([, nom]) => !q || normaliser(nom).includes(q));
+    const vide = code => compteurs[code] === 0;
+    const choix = liste.filter(([, nom]) => !q || normaliser(nom).includes(q))
+      .sort((a, b) => vide(a[0]) - vide(b[0]));  // sans chaîne stable : à la fin
     if (!choix.length) return;
     const h = document.createElement("h4");
     h.textContent = titre;
@@ -1076,8 +1108,11 @@ function remplirFeuille(filtre = "") {
     choix.forEach(([code, nom]) => {
       const b = document.createElement("button");
       b.className = "option" + (code === etat.code ? " actif" : "") + (large ? " large" : "");
+      const n = compteurs[code];
+      const detail = n === undefined ? sousTitre
+        : n ? `${n} chaîne${n > 1 ? "s" : ""} stable${n > 1 ? "s" : ""}` : "Aucune chaîne stable";
       b.innerHTML = `<span class="drapeau">${drapeau(code)}</span>
-        <span class="option-texte">${echapper(nom)}${sousTitre ? `<small>${sousTitre}</small>` : ""}</span>`;
+        <span class="option-texte">${echapper(nom)}${detail ? `<small>${detail}</small>` : ""}</span>`;
       b.onclick = () => {
         fermerFeuille();
         if (code !== etat.code) {
@@ -1100,6 +1135,10 @@ function remplirFeuille(filtre = "") {
 
 function ouvrirFeuille() {
   remplirFeuille();
+  fetch("/api/compteurs").then(r => r.json()).then(recus => {
+    compteurs = recus;
+    if (!$("feuille").hidden) remplirFeuille($("feuille-champ").value);
+  }).catch(() => {});
   $("feuille-champ").value = "";
   $("feuille").hidden = false;
   corps.classList.add("bloque");

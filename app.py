@@ -37,6 +37,7 @@ import requests
 from flask import Flask, Response, abort, g, jsonify, redirect, render_template, request
 from werkzeug.middleware.proxy_fix import ProxyFix
 
+import controle
 import paiements
 from cache_partage import CachePartage
 from securite import AdaptateurPublic, Limiteur, type_sans_danger
@@ -181,6 +182,8 @@ DUREE_VERIFICATION = 6 * 3600      # on revérifie les chaînes toutes les 6 heu
 DUREE_MASQUAGE = 3 * 24 * 3600     # une chaîne signalée reste masquée 3 jours
 NB_TESTS_EN_PARALLELE = 64         # nombre de chaînes testées en même temps
 DELAI = (4, 7)                     # secondes : (connexion, réponse)
+VITESSE_CONFORT = 1.2              # en dessous, la chaîne risque de couper
+PAUSE_APRES_ECHEC = 5 * 60         # s avant de retenter une liste qui a échoué
 SEUIL_SIGNALEMENTS = 3             # signalements avant de masquer une chaîne que le serveur lit bien
 # Préparation automatique : le serveur reteste chaque liste un peu AVANT qu'elle expire,
 # pour qu'un visiteur ne tombe jamais sur une liste à préparer
@@ -244,9 +247,11 @@ EN_COURS = {}
 VERROU = threading.Lock()
 DERNIERS_FORCAGES = {}  # {code: date du dernier retest demandé par un visiteur}
 
-# Signalements reçus depuis le démarrage : {url: {adresses IP différentes}}
-SIGNALEMENTS = {}
+# Ce que les visiteurs ont constaté depuis le démarrage : {url: {adresse IP: lecture réussie ?}}
+AVIS = {}
+ECHECS = {}  # {code: date du dernier échec} : on ne relance pas une liste en boucle
 LIMITE_SIGNALEMENTS = Limiteur(30, 10 * 60)  # par adresse IP
+LIMITE_LECTURES = Limiteur(120, 10 * 60)
 EN_CONTROLE = set()  # chaînes en train d'être retestées après un signalement
 
 
@@ -344,7 +349,7 @@ def lire_playlist_hls(url, entetes):
     try:
         if reponse.status_code != 200:
             return None
-        debut = reponse.raw.read(200_000, decode_content=True).decode("utf-8", "ignore")
+        debut = controle.lire_limite(reponse, 400_000, 8).decode("utf-8", "ignore")
         if not debut.lstrip().startswith("#EXTM3U"):
             return None  # ce n'est pas un flux HLS : le lecteur ne saura pas le lire
         lignes = [ligne.strip() for ligne in debut.splitlines() if ligne.strip()]
@@ -353,13 +358,13 @@ def lire_playlist_hls(url, entetes):
         reponse.close()
 
 
-def flux_fonctionne(chaine):
-    """Teste si la chaîne diffuse vraiment : on va jusqu'à un morceau de vidéo.
+def examiner(chaine):
+    """Teste si un navigateur pourra vraiment lire la chaîne, jusqu'à un morceau de vidéo.
 
-    Renvoie :
-      "direct" -> le navigateur peut lire le flux tout seul
-      "relais" -> le flux marche, mais le navigateur doit passer par notre serveur
-      None     -> la chaîne ne diffuse pas
+    Renvoie None si elle ne passe pas, sinon :
+      "mode"    "direct" (le navigateur lit le flux seul) ou "relais" (via notre serveur)
+      "vitesse" secondes de vidéo reçues par seconde (moins de 1 : ça coupe), None si inconnue
+      "suite"   de quoi vérifier plus tard que le direct avance (voir `avance`)
 
     Un flux HLS a souvent 2 niveaux :
       playlist principale -> playlist d'une qualité -> morceaux de vidéo (segments)
@@ -370,29 +375,105 @@ def flux_fonctionne(chaine):
     direct = not chaine.get("ua") and not chaine.get("referer")
     try:
         for _ in range(3):  # on descend de niveau en niveau
+            demande = url
             resultat = lire_playlist_hls(url, entetes)
             if resultat is None:
                 return None
             lignes, url, autorise = resultat
+            texte = "\n".join(lignes)
+            if not controle.playlist_lisible(texte):
+                return None
             # Pas d'autorisation CORS ou lien en http : le navigateur sera bloqué
             if not autorise or not url.startswith("https://"):
                 direct = False
             liens = [urljoin(url, l) for l in lignes if not l.startswith("#")]
             if not liens:
                 return None
-            if any(l.startswith("#EXTINF") for l in lignes):
-                # Dernier niveau : on teste le dernier morceau de vidéo
+            durees = re.findall(r"#EXTINF:\s*([\d.]+)", texte)
+            if durees:
+                # Dernier niveau : on télécharge le début du dernier morceau de vidéo
+                duree = float(durees[-1])
                 segment = aller_chercher(liens[-1], headers=entetes, timeout=DELAI, stream=True)
-                segment.close()
-                if segment.status_code not in (200, 206):
-                    return None
-                if not cors_ok(segment) or not segment.url.startswith("https://"):
-                    direct = False
-                return "direct" if direct else "relais"
+                try:
+                    if segment.status_code not in (200, 206):
+                        return None
+                    donnees = controle.lire_limite(segment, 128 * 1024, 6)
+                    # Le débit est mesuré sur la suite : un téléchargement démarre toujours lentement
+                    depart = time.monotonic()
+                    suite = controle.lire_limite(segment, 256 * 1024, 6)
+                    temps = max(time.monotonic() - depart, 0.001)
+                    if not controle.segment_lisible(donnees, "METHOD=AES-128" in texte):
+                        return None
+                    if not cors_ok(segment) or not segment.url.startswith("https://"):
+                        direct = False
+                    taille = segment.headers.get("Content-Length", "")
+                    vitesse = None
+                    if taille.isdigit() and len(suite) >= 64 * 1024 and "#EXT-X-BYTERANGE" not in texte:
+                        vitesse = round(duree * min(1, len(suite) / int(taille)) / temps, 2)
+                finally:
+                    segment.close()
+                return {"mode": "direct" if direct else "relais", "vitesse": vitesse,
+                        "suite": (demande, lignes, duree, time.monotonic())}
             url = liens[0]  # playlist principale : on suit la première qualité
         return None
-    except (requests.RequestException, OSError, ValueError):
+    except Exception:
+        # N'importe quelle erreur = la chaîne ne passe pas. Surtout ne rien laisser
+        # remonter : une seule chaîne ferait échouer la liste entière.
         return None
+
+
+def avance(chaine, examen):
+    """Vrai si le direct progresse : une image figée répond bien, mais ne montre rien."""
+    url, lignes, duree, lu_a = examen["suite"]
+    time.sleep(max(0, lu_a + min(max(3 * duree, 15), 30) - time.monotonic()))
+    entetes = entetes_pour(chaine.get("ua"), chaine.get("referer"))
+    for essai in range(2):
+        try:
+            resultat = lire_playlist_hls(url, entetes)
+            if resultat:
+                return resultat[0] != lignes
+        except Exception:
+            pass
+        time.sleep(2)
+    return False
+
+
+def flux_fonctionne(chaine):
+    """Mode de lecture (« direct » / « relais »), ou None si la chaîne ne passe pas."""
+    examen = examiner(chaine)
+    return examen and examen["mode"]
+
+
+def est_stable(chaine, vitesse):
+    """Une chaîne sur laquelle on peut compter : débit confortable, et pas d'horaires ou de pays limités."""
+    nom = chaine["nom"].lower()
+    return (vitesse is None or vitesse >= VITESSE_CONFORT) \
+        and "[not 24/7]" not in nom and "[geo-blocked]" not in nom
+
+
+def avis(url):
+    """(visiteurs qui ont pu regarder, visiteurs qui n'ont pas pu)"""
+    votes = list(AVIS.get(url, {}).values())
+    return sum(votes), len(votes) - sum(votes)
+
+
+def donner_avis(url, ip, ok):
+    with VERROU:
+        votes = AVIS.setdefault(url, {})
+        if ip in votes or len(votes) < 500:
+            votes[ip] = ok
+
+
+def fiable(chaine):
+    """Mise en avant (et seule à pouvoir être payante) : stable, et confirmée par les visiteurs."""
+    ok, ko = avis(chaine["url"])
+    if ko >= 2 and ko >= ok:
+        return False
+    return chaine.get("stable", False) or (ok >= 3 and ok >= 4 * ko)
+
+
+def est_payante(chaine):
+    return paiements.chaine_premium(chaine) and fiable(chaine)
 
 
 # ---------- Relais : notre serveur va chercher le flux à la place du navigateur ----------
@@ -501,7 +582,7 @@ def trouver_chaine(url):
             for c in avancement.get("chaines", []):
                 if c["url"] == url:
                     return c
-    for fichier in DOSSIER_CACHE.glob("*.v2.json"):
+    for fichier in DOSSIER_CACHE.glob("*.v3.json"):
         donnees = lire_json(fichier) or {}
         for c in donnees.get("chaines", []):
             if c["url"] == url:
@@ -521,13 +602,12 @@ def recontroler(chaine, ip):
         if flux_fonctionne(chaine) is None:
             masquer(url)
             return
-        with VERROU:
-            SIGNALEMENTS.setdefault(url, set()).add(ip)
-            trop = len(SIGNALEMENTS[url]) >= SEUIL_SIGNALEMENTS
-            if trop:
-                del SIGNALEMENTS[url]
-        if trop:
+        donner_avis(url, ip, False)
+        ok, ko = avis(url)
+        if ko >= SEUIL_SIGNALEMENTS and ko > ok:
             masquer(url)
+            with VERROU:
+                AVIS.pop(url, None)  # nouvelle chance après la période de masquage
     finally:
         with VERROU:
             EN_CONTROLE.discard(url)
@@ -535,8 +615,8 @@ def recontroler(chaine, ip):
 
 # ---------- 4. Vérifier toutes les chaînes d'un pays ----------
 def fichier_resultat(code):
-    # « v2 » : les anciens résultats (sans relais) sont ignorés et retestés
-    return DOSSIER_CACHE / f"{code}.v2.json"
+    # « v3 » : les anciens résultats (contrôle moins strict) sont ignorés et retestés
+    return DOSSIER_CACHE / f"{code}.v3.json"
 
 
 def lire_resultat(code):
@@ -553,22 +633,23 @@ def verifier_pays(code):
             EN_COURS[code]["total"] = len(chaines)
 
         def tester(chaine):
-            mode = flux_fonctionne(chaine)
+            examen = examiner(chaine)
+            if examen:
+                chaine["mode"] = examen["mode"]
+                chaine["stable"] = est_stable(chaine, examen["vitesse"])
             with VERROU:
                 EN_COURS[code]["fait"] += 1
-                if mode:
+                if examen:
                     # Visible tout de suite dans la page, sans attendre la fin des tests
-                    EN_COURS[code]["chaines"].append({**chaine, "mode": mode})
-            return mode
+                    EN_COURS[code]["chaines"].append(dict(chaine))
+            return examen
 
         with ThreadPoolExecutor(NB_TESTS_EN_PARALLELE) as groupe:
             resultats = list(groupe.map(tester, chaines))
-
-        valides = []
-        for chaine, mode in zip(chaines, resultats):
-            if mode:
-                chaine["mode"] = mode
-                valides.append(chaine)
+            # 2e passage, un peu plus tard : on écarte les directs figés
+            passees = [(c, e) for c, e in zip(chaines, resultats) if e]
+            progres = list(groupe.map(lambda couple: avance(*couple), passees))
+        valides = [c for (c, _), ok in zip(passees, progres) if ok]
         fichier_resultat(code).write_text(json.dumps({
             "date": time.time(),
             "total": len(chaines),
@@ -576,6 +657,7 @@ def verifier_pays(code):
         }, ensure_ascii=False), encoding="utf-8")
     except Exception as erreur:  # on note l'erreur pour l'afficher dans la page
         print(f"[verification] {code} : échec — {type(erreur).__name__}: {erreur}", flush=True)
+        ECHECS[code] = time.time()
         EN_COURS[code]["erreur"] = str(erreur)
         time.sleep(5)
     finally:
@@ -645,17 +727,19 @@ def preparer(chaines, masquees, abonne=True):
     for c in chaines:
         if c["url"] in masquees:
             continue
-        premium = paiements.chaine_premium(c)
+        premium = est_payante(c)
+        sure = fiable(c)
         if premium and not abonne:
             prets.append({
                 "nom": c["nom"], "logo": c.get("logo", ""), "categorie": c.get("categorie", ""),
                 # identifiant stable mais qui ne révèle pas l'adresse du flux
                 "url": "premium:" + hashlib.sha256(c["url"].encode()).hexdigest()[:16],
-                "premium": True, "verrou": True,
+                "premium": True, "verrou": True, "fiable": True,
             })
             continue
         c = dict(c)
-        c["premium"] = premium
+        c["premium"], c["fiable"] = premium, sure
+        c.pop("stable", None)
         # « lien » = l'adresse directe, ou celle de notre relais
         if c.get("mode") == "direct":
             c["lien"] = c["url"]
@@ -723,12 +807,15 @@ def api_chaines():
 
     with VERROU:
         avancement = EN_COURS.get(code)
+        resultat = lire_resultat(code)
         if avancement and "erreur" in avancement:
             del EN_COURS[code]
+            avancement = None
+        echec_recent = time.time() - ECHECS.get(code, 0) < PAUSE_APRES_ECHEC
+        if echec_recent and not avancement and not resultat:
             # Le détail technique reste dans les journaux du serveur, jamais chez l'utilisateur
             return jsonify({"erreur": "Liste momentanément indisponible"}), 502
 
-        resultat = lire_resultat(code)
         a_jour = resultat and time.time() - resultat["date"] < DUREE_VERIFICATION
 
         if forcer and not avancement:
@@ -736,7 +823,7 @@ def api_chaines():
             if forcer:
                 DERNIERS_FORCAGES[code] = time.time()
 
-        if not avancement and (forcer or not a_jour):
+        if not avancement and not echec_recent and (forcer or not a_jour):
             avancement = lancer_verification(code)
 
         if avancement and (forcer or not resultat):
@@ -756,7 +843,8 @@ def api_chaines():
     # Elle est préparée et compressée UNE fois, puis resservie à tous les visiteurs
     # tant que ni la liste ni les chaînes masquées n'ont changé.
     # Deux versions par liste : abonnés et non abonnés
-    version = (resultat["date"], version_fichier(FICHIER_MASQUEES), expiration())
+    version = (resultat["date"], version_fichier(FICHIER_MASQUEES), expiration(),
+               int(time.time()) // 120)  # les avis des visiteurs sont repris toutes les 2 min
     memo = LISTES_PRETES.get((code, abonne))
     if not memo or memo[0] != version:
         corps = json.dumps({
@@ -768,6 +856,23 @@ def api_chaines():
         memo = LISTES_PRETES[(code, abonne)] = (version, corps, gzip.compress(corps, 6))
     return reponse_compressee(memo[1], memo[2], "application/json")
 
+
+@app.route("/api/compteurs")
+def api_compteurs():
+    """{code: nombre de chaînes stables} pour chaque liste déjà prête (affiché dans le menu)."""
+    tranche = int(time.time()) // 120
+    if _MEMO_COMPTEURS.get("tranche") != tranche:
+        masquees = lire_masquees()
+        compteurs = {}
+        for code in PLAYLISTS:
+            resultat = lire_resultat(code)
+            if resultat:
+                compteurs[code] = sum(c["url"] not in masquees and fiable(c) for c in resultat["chaines"])
+        _MEMO_COMPTEURS.update(tranche=tranche, compteurs=compteurs)
+    return jsonify(_MEMO_COMPTEURS["compteurs"])
+
+
+_MEMO_COMPTEURS = {}
 
 # {(code, abonné ?): (version, json, json compressé)}
 LISTES_PRETES = {}
@@ -928,6 +1033,18 @@ def api_signaler():
             return jsonify({"ok": True})
         EN_CONTROLE.add(url)
     threading.Thread(target=recontroler, args=(chaine, ip), daemon=True).start()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/lecture", methods=["POST"])
+def api_lecture():
+    """Le navigateur confirme que la chaîne s'est bien lue : elle gagne en fiabilité."""
+    donnees = request.get_json(silent=True)
+    url = donnees.get("url") if isinstance(donnees, dict) else None
+    ip = request.remote_addr or ""
+    if not isinstance(url, str) or not LIMITE_LECTURES.prendre(ip) or trouver_chaine(url) is None:
+        return jsonify({"ok": False})
+    donner_avis(url, ip, True)
     return jsonify({"ok": True})
 
 
